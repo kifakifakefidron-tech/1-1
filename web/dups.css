@@ -23,11 +23,23 @@
 .dp-ai small { color: var(--ink-2); font-size: 13px; line-height: 1.45; }
 .dp-ai .dp-ai-confidence { color: var(--ink-3); font-size: 12px; }
 .dp-ai .dp-ai-fresh { color: var(--gold); font-weight: 600; }
-.dp-ai-actions, .dp-training-counts { display: flex; flex-wrap: wrap; gap: 8px; }
+.dp-ai-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .dp-ai-actions .chip { min-height: 38px; }
 .dp-ai .dp-ai-hold { margin-top: 3px; font-weight: 600; }
-.dp-training { margin: 0 0 12px; }
-.dp-training p { margin: 6px 0 0; }
+.dp-training { margin: 16px 0 0; padding: 16px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--r-lg); }
+.dp-training-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.dp-training-head h2 { margin: 0; color: var(--ink); font: 600 22px/1.25 var(--head); }
+.dp-training-main { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 3fr); gap: 12px; }
+.dp-training-score, .dp-training-item { display: grid; align-content: start; gap: 5px; padding: 10px 12px; min-width: 0;
+  border-radius: var(--r-md); border: 1px solid var(--line); color: var(--ink-2); font-size: 13px; }
+.dp-training-score strong { color: var(--gold); font: 600 30px/1 var(--head); }
+.dp-training-score small { color: var(--ink-3); }
+.dp-training-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.dp-training-item b { color: var(--ink); font-size: 16px; }
+.dp-training-item progress { width: 100%; height: 7px; accent-color: var(--gold); }
+.dp-training p { margin: 10px 0 0; }
+@media (max-width: 860px) { .dp-training-main { grid-template-columns: 1fr; } }
+@media (max-width: 520px) { .dp-training-counts { grid-template-columns: 1fr; } }
 .dp-explanation { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); color: var(--ink-2); }
 .dp-explanation summary { cursor: pointer; color: var(--gold); font-weight: 600; }
 .dp-explanation > label { display: block; margin: 10px 0 6px; font-size: 14px; }

@@ -8,7 +8,7 @@ from .rules import mask_phones
 
 LABELS = ("repeat", "diff", "market")
 REQUIRED = 300
-CONFIDENCE = 0.90
+CONFIDENCE = 0.84
 LESSON_LIMIT = 600
 FIELDS = {
     "address": ("населённый пункт", "ЖК", "улица", "дом и корпус", "номер квартиры"),
@@ -20,13 +20,40 @@ FIELDS = {
 }
 
 
-def progress(conn) -> dict:
-    counts = dict.fromkeys(LABELS, 0)
-    for label, count in conn.execute("""SELECT status, COUNT(*) FROM dup_pairs
-        WHERE user_id > 0 AND status IN ('repeat','same','diff','market') GROUP BY status"""):
+def progress(conn, reviewer_id: int | None = None) -> dict:
+    by_reviewer = {}
+    for user_id, label, count in conn.execute("""SELECT user_id,status,COUNT(*) FROM dup_pairs
+        WHERE user_id>0 AND status IN ('repeat','same','diff','market') GROUP BY user_id,status"""):
+        counts = by_reviewer.setdefault(user_id, dict.fromkeys(LABELS, 0))
         counts["repeat" if label == "same" else label] += count
-    return {"counts": counts, "required": REQUIRED, "ready": min(counts.values()) >= REQUIRED,
+    ready = any(min(counts.values()) >= REQUIRED for counts in by_reviewer.values())
+    if reviewer_id is None:
+        counts = {label: sum(reviewer[label] for reviewer in by_reviewer.values()) for label in LABELS}
+    else:
+        counts = by_reviewer.get(reviewer_id, dict.fromkeys(LABELS, 0))
+    return {"counts": counts, "required": REQUIRED, "ready": ready,
             "confidence": CONFIDENCE}
+
+
+def agreement(conn, reviewer_id: int | None = None) -> dict:
+    """Сравнивает ручные решения с подсказкой, сохранённой при разборе пары."""
+    compared, agreed = conn.execute("""WITH reviewed(verdict,proposed) AS (
+        SELECT CASE p.status WHEN 'same' THEN 'repeat' ELSE p.status END,
+            CASE WHEN json_valid(r.snapshot) THEN
+                CASE WHEN json_type(r.snapshot,'$.seen_verdict') IS NOT NULL
+                     THEN json_extract(r.snapshot,'$.seen_verdict')
+                     ELSE json_extract(r.snapshot,'$.ai.verdict') END
+                WHEN json_valid(p.ai) THEN json_extract(p.ai,'$.verdict')
+            END
+        FROM dup_pairs p LEFT JOIN dup_review_actions r ON r.id=(
+            SELECT h.id FROM dup_review_actions h
+            WHERE h.pair_id=p.id AND h.user_id=p.user_id AND h.action='manual' AND h.decision=p.status
+            ORDER BY h.id DESC LIMIT 1
+        )
+        WHERE p.user_id>0 AND p.status IN ('repeat','same','diff','market') AND (? IS NULL OR p.user_id=?)
+    ) SELECT COUNT(*),COALESCE(SUM(verdict=proposed),0) FROM reviewed WHERE proposed IN ('repeat','diff','market')""",
+                                    (reviewer_id, reviewer_id)).fetchone()
+    return {"compared": compared, "agreed": agreed}
 
 
 def revision(conn) -> int:

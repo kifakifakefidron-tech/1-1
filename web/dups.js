@@ -5,6 +5,7 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const n0 = (x) => Number(x || 0).toLocaleString("ru-RU");
+  const percent = (value) => `${n0(Math.round(value * 10000) / 100)}%`;
   const ic = (n) => (window.ic ? window.ic(n) : "");
   const day = (ts) => ts ? new Date(ts * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "—";
   const mln = (p, deal) => !p ? "—" : deal === "rent" ? `${n0(Math.round(p / 1000))} тыс. ₽/мес`
@@ -206,7 +207,7 @@
     const verdict = AI_LABELS[p.ai?.verdict];
     if (verdict) {
       const kept = p.ai.verdict === "repeat" && p.ai.keep_id;
-      const confidence = p.ai.confidence == null ? "" : `<small class="dp-ai-confidence">Уверенность модели ${Math.floor(p.ai.confidence * 100)}%</small>`;
+      const confidence = p.ai.confidence == null ? "" : `<small class="dp-ai-confidence">Уверенность модели ${percent(p.ai.confidence)}</small>`;
       const reason = p.ai.manual_reason || (p.manual_override ? "Пара возвращена на ручную проверку."
         : !data.training?.ready ? "До набора примеров решение подтверждает администратор."
         : p.learning_slot === 1 ? "Пара выбрана для фоновой проверки." : "Эта пара оставлена для ручной проверки.");
@@ -374,20 +375,46 @@
         · в очереди ${n0(s.open)}</small></div>`).join("");
   }
 
+  function trainingHTML(training, review) {
+    const active = training.ready && data.ai_enabled;
+    const state = !data.ai_enabled ? "DeepSeek не подключён" : active ? "Авторазбор включён" : "Сбор примеров";
+    const rule = active
+      ? `Авторазбор проверяет каждую вторую спорную пару и применяет решения при уверенности выше ${percent(training.confidence)}.`
+      : training.ready ? "Набор примеров готов."
+        : `Авторазбор запустится после ${n0(training.required)} ручных решений по каждому варианту. Порог уверенности выше ${percent(training.confidence)}.`;
+    return `<header class="dp-training-head">
+      <h2 id="dpTrainingTitle">Обучение DeepSeek</h2>
+      <span class="chip${active ? " on" : ""}">${state}</span>
+    </header>
+    <div class="dp-training-main">
+      <div class="dp-training-score">
+        <span>Совпадение подсказок с вашими решениями</span>
+        <strong>${review?.compared ? percent(review.agreed / review.compared) : "—"}</strong>
+        <small>${review?.compared ? `${n0(review.agreed)} из ${n0(review.compared)} сравнённых подсказок`
+          : "Пока нет решений с подсказкой для сравнения."}</small>
+      </div>
+      <div class="dp-training-counts" role="group" aria-label="Ваши ручные решения">
+        ${["repeat", "diff", "market"].map((label) => {
+          const count = training.counts[label];
+          const amount = `${n0(count)} из ${n0(training.required)}`;
+          return `<div class="dp-training-item">
+            <span>${esc(AI_LABELS[label])}</span>
+            <b>${amount}</b>
+            <progress value="${Math.min(count, training.required)}" max="${training.required}"
+              aria-label="${esc(AI_LABELS[label])}" aria-valuetext="${amount}"></progress>
+          </div>`;
+        }).join("")}
+      </div>
+    </div>
+    <p class="note">${rule}${data.ai_enabled ? " Для подтверждённых изменений цены порог 90%." : ""}</p>`;
+  }
+
   function render() {
     const training = data.training;
     $("dpInfo").hidden = tab !== "training";
-    $("dpLead").textContent = training?.ready && data.ai_enabled
-      ? `DeepSeek проверяет каждую вторую пару и применяет решения с уверенностью от ${Math.round(training.confidence * 100)}%.`
-      : "Решения и пояснения сохраняются как примеры для DeepSeek.";
-    $("dpTraining").innerHTML = training ? `
-      <div class="dp-training-counts">${["repeat", "diff", "market"].map((k) =>
-        `<span class="chip">${esc(AI_LABELS[k])} <b>${n0(training.counts[k])} / ${n0(training.required)}</b></span>`).join("")}</div>
-      <p class="note">${training.ready ? (data.ai_enabled ? "Набор примеров готов." : "Набор примеров готов. DeepSeek не подключён.")
-        : "Для авторазбора спорных пар нужно 300 ручных решений по каждому варианту."}</p>
-      ${data.ai_enabled ? '<p class="note">DeepSeek применяет подтверждённые обновления цены при уверенности от 90%.</p>' : ""}
-      <p class="note">Обновлено цен автоматически <strong>${n0(data.price_auto)}</strong>.</p>
-      ${data.price_excluded ? `<p class="note">Исключено из очереди ${n0(data.price_excluded)} пар с разницей цен от 400 000 ₽.</p>` : ""}` : "";
+    $("dpLead").textContent = "Решения и пояснения сохраняются как примеры для DeepSeek.";
+    $("dpTraining").hidden = !training || (!comparing() && tab !== "training");
+    $("dpTraining").innerHTML = training ? trainingHTML(training, data.ai_review) : "";
     $("dpTabs").innerHTML = [["open", "В очереди", data.counts.open], ["price", "Только цена", data.counts.price],
       ["auto", "Старые автосклейки", data.counts.auto],
       ["done", "История решений", data.counts.done], ["training", "Обучение"]].map(([k, l, n]) =>
@@ -398,10 +425,10 @@
       renderComparison();
     } else $("dpBody").innerHTML = tab === "training" ? "" : listHTML();
     $("dpStats").innerHTML = statsHTML(data.stats || []);
-    const review = data.ai_review;
     $("dpAiStats").textContent = [
       data.ai_enabled ? `Решения DeepSeek · ${n0(data.ai_auto)} применено · ${n0(data.ai_unconfirmed)} оставлено раздельно.` : "",
-      review?.compared ? `Рекомендации совпали с вашими решениями в ${n0(review.agreed)} из ${n0(review.compared)} пар.` : "",
+      `Автоматически обновлено цен ${n0(data.price_auto)}.`,
+      data.price_excluded ? `Исключено из очереди ${n0(data.price_excluded)} пар с разницей цен от 400 000 ₽.` : "",
     ].filter(Boolean).join(" ");
     if (!document.activeElement || document.activeElement.id !== "dpGIn") $("dpGroups").innerHTML = groupsHTML(data.phone_groups || []);
   }
@@ -473,7 +500,7 @@
       skipped.add(p.id);
       return load();
     }
-    const body = { id: p.id, verdict: v };
+    const body = { id: p.id, verdict: v, seen_verdict: p.ai?.verdict || "" };
     if (feedback === "rejected" && v === corrections.get(p.id)) {
       toast("Выберите другой вариант или подтвердите подсказку.");
       return;

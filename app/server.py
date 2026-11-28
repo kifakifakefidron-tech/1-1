@@ -3398,7 +3398,7 @@ def api_admin_dups(request: Request, body: dict | None = None):
         off = 0
     skip = [int(value) for value in q.get("skip", "").split(",")[:150] if value.isascii() and value.isdigit() and len(value) <= 18]
     limit = 1 if q.get("view") == "pair" and status in ("open", "price") else 30
-    return JSONResponse(dupreview.pairs(conn, status, limit, off, skip))
+    return JSONResponse(dupreview.pairs(conn, status, limit, off, skip, reviewer_id=user["id"]))
 
 
 def api_admin_recheck(request: Request, body: dict | None = None):

@@ -139,7 +139,8 @@ def upsert_phone_user(conn: sqlite3.Connection, phone: str) -> sqlite3.Row:
 # его (код из письма на ту почту / звонок с того номера) — аккаунты объединяются: всё переносится в старший ───
 _USER_TABLES = ("sessions", "trials", "favorites", "phone_views", "promo_uses", "complaints", "payments", "agent_phones",
                 "phone_codes", "listing_edits", "saved_searches", "notes", "notices", "planner_events", "planner_notes",
-                "collections", "clients", "hidden_listings", "presence", "work_notes", "cookie_consents")
+                "collections", "clients", "hidden_listings", "presence", "work_notes", "cookie_consents",
+                "dup_pairs", "dup_review_actions")
 
 
 def merge_users(conn: sqlite3.Connection, a: int, b: int) -> int:
