@@ -11,6 +11,8 @@
     : `${(p / 1e6).toFixed(2).replace(/\.?0+$/, "").replace(".", ",")} млн ₽`;
   const TYPES = { flat: "Квартира", new: "Квартира", room: "Комната", house: "Дом", land: "Участок", commercial: "Коммерция" };
   const KIND_ROOM = { studio: "студия", euro: "евро", mini: "мини" };
+  const nav = document.querySelector("header.nav");
+  const reviewLayout = new ResizeObserver(syncReviewOffsets);
 
   let tab = "open", data = null, pairs = [], busy = false, loading = false;
   const skipped = new Set();
@@ -152,6 +154,13 @@
         <span class="mark">${esc(p.kind_label)}</span>
         <span class="dp-count">Пар в очереди: ${n0(data.counts[tab])}</span>
       </header>
+      <div class="dp-acts" id="dpActions" role="group" aria-label="Решение по паре">
+        <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст выбранной карточки и объединить фото"><kbd>1</kbd> Один объект</button>
+        <button type="button" class="pill light dp-diff" data-v="diff"><kbd>2</kbd> Разные объекты</button>
+        <button type="button" class="pill light dp-mkt" data-v="market"><kbd>3</kbd> Один объект · разные агенты</button>
+        <button type="button" class="pill light dp-skip" data-v="skip"><kbd>→</kbd> Пропустить</button>
+        <button type="button" class="pill light dp-ai-jump" id="dpAiJump" aria-controls="dpAssistant">DeepSeek</button>
+      </div>
       <div class="dp-workspace">
         <div class="dp-content">
           <section aria-labelledby="dpTextTitle">
@@ -179,13 +188,6 @@
           ${explanationHTML(p)}
           <div id="dpAssess">${assessHTML(p)}</div>
         </aside>
-      </div>
-      <div class="dp-acts">
-        <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст выбранной карточки и объединить фото"><kbd>1</kbd> Один объект</button>
-        <button type="button" class="pill light dp-diff" data-v="diff"><kbd>2</kbd> Разные объекты</button>
-        <button type="button" class="pill light dp-mkt" data-v="market"><kbd>3</kbd> Один объект · разные агенты</button>
-        <button type="button" class="pill light dp-skip" data-v="skip"><kbd>→</kbd> Пропустить</button>
-        <button type="button" class="pill light dp-ai-jump" id="dpAiJump" aria-controls="dpAssistant">DeepSeek</button>
       </div>
     </section>`;
   }
@@ -402,6 +404,7 @@
       ["done", "История решений", data.counts.done], ["training", "Обучение"]].map(([k, l, n]) =>
       `<button type="button" class="chip${tab === k ? " on" : ""}" data-tab="${k}">${l}${n == null ? "" : ` <b>${n0(n)}</b>`}</button>`).join("");
     document.body.classList.toggle("dp-comparing", comparing() && pairs.length > 0);
+    reviewLayout.disconnect();
     if (comparing()) {
       renderComparison();
     } else $("dpBody").innerHTML = tab === "training" ? "" : listHTML();
@@ -426,8 +429,23 @@
       $("dpBody").insertAdjacentHTML("afterbegin", `<p class="note">Автоматически объединено версий <strong>${n0(data.price_auto)}</strong>
         · <button type="button" class="chip" data-tab="done">История решений</button></p>`);
     }
-    if (pair) renderAI(pair);
+    if (pair) {
+      renderAI(pair);
+      reviewLayout.observe($("dpActions"));
+      reviewLayout.observe(nav);
+      syncReviewOffsets();
+    }
     updateActions();
+  }
+
+  function syncReviewOffsets() {
+    const actions = $("dpActions");
+    if (!actions) return;
+    const navHeight = nav.offsetHeight;
+    const navTop = Number.parseFloat(getComputedStyle(nav).top) || 0;
+    const pair = actions.parentElement;
+    pair.style.setProperty("--dp-nav-bottom", `${navHeight ? navHeight + navTop : 0}px`);
+    pair.style.setProperty("--dp-actions-height", `${actions.offsetHeight}px`);
   }
 
   function updateActions() {
