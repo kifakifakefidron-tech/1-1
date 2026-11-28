@@ -218,7 +218,7 @@ def tick(conn) -> dict:
         exact = dupreview.resolve_exact_repeats(conn)
         if exact["merged"]:
             stats["exact_repeats"] = exact
-        if config.DUP_AI_AUTO and (ai_duplicates := dupreview.auto_review(conn)):
+        if ai_duplicates := dupreview.auto_review(conn, learned=True):
             stats["dup_ai"] = ai_duplicates
     except Exception:  # noqa: BLE001
         conn.rollback()

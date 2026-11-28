@@ -18,6 +18,7 @@ LINK_STATUSES = ("market", "repeat", "linked")
 LINK_TYPES = str(LINK_STATUSES)
 MERGED_REPEAT = "dup_repeat"
 REVIEW_AREA_TOLERANCE_M2 = 2
+REVIEW_PRICE_GAP = 400_000
 MATCH_FIELDS = ("id, type, deal, rooms, room_kind, area, land, floor, floors, complex, street, house, "
                 "settlement, price, price_doubt, phones, phone_roles, title, last_seen")
 
@@ -164,7 +165,12 @@ def place_keys(row):
 
 
 def known_price(row):
-    return None if row["price_doubt"] else row["price"]
+    return None if "price_doubt" in row.keys() and row["price_doubt"] else row["price"]
+
+
+def review_price_gap(a, b) -> bool:
+    left, right = known_price(a), known_price(b)
+    return bool(left and right and left > 0 and right > 0 and abs(left - right) >= REVIEW_PRICE_GAP)
 
 
 def _different(a, b):
@@ -477,7 +483,7 @@ def _build_groups(conn: sqlite3.Connection):
             same_contact = bool(phones_a & phones_b)
             if same_contact and (phones_a != phones_b or agent_key(rows[a]) != agent_key(rows[b])):
                 continue
-            if pair not in decisions and not identity_conflict(rows[a], rows[b]) \
+            if pair not in decisions and not review_price_gap(rows[a], rows[b]) and not identity_conflict(rows[a], rows[b]) \
                     and _matching_photos(rows[a], rows[b], photos_a & photos_b, single_photo, exact=same_contact):
                 pairs.add(pair)
 

@@ -560,15 +560,15 @@ def test_fresh_review_merges_land_reposts_with_a_new_price(conn, monkeypatch):
                     land=18.6,street='Фабрициуса',settlement='Сочи',house=NULL WHERE id IN (?,?)""", (old, fresh))
     conn.execute("UPDATE listings SET fragment=?,price=40000000,last_seen=50 WHERE id=?",
                  (original + "\nЦена 40 000 000 рублей", old))
-    conn.execute("UPDATE listings SET fragment=?,price=35000000,first_seen=20,last_seen=20 WHERE id=?",
-                 (original + "\nЦена 35 000 000 рублей", fresh))
+    conn.execute("UPDATE listings SET fragment=?,price=39700000,first_seen=20,last_seen=20 WHERE id=?",
+                 (original + "\nЦена 39 700 000 рублей", fresh))
     pid = pair(conn, old, fresh, kind="text")
     _save_unconfirmed_review(conn, pid, "repeat", 0.95)
     monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
         "object": "same", "agent": "same", "confidence": 0.95, "evidence": []})
     result = dupreview.review_ai(conn, pid, refresh=True)
     assert result["applied"] and result["ai"]["keep_id"] == fresh
-    assert tuple(conn.execute("SELECT id,price FROM listings WHERE is_active=1").fetchone()) == (fresh, 35000000)
+    assert tuple(conn.execute("SELECT id,price FROM listings WHERE is_active=1").fetchone()) == (fresh, 39700000)
     assert conn.execute("SELECT merged_into FROM listings WHERE id=?", (old,)).fetchone()[0] == fresh
 
 

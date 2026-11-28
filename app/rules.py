@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .textnorm import norm
+from .textnorm import norm, words
 
 TYPES = ("flat", "new", "room", "house", "land", "commercial")
 TYPE_LABELS = {
@@ -535,25 +535,53 @@ def _street_house(match: re.Match) -> str | None:
     return re.sub(r"\s+", "", number) if number else None
 
 
-def _street_postfix(text: str) -> tuple[str | None, str | None]:
-    for m in _STREET_POST_RE.finditer(text):
-        name = re.sub(r"\s+", " ", m.group("name")).strip(" .-")
-        if len(name) >= 3 and _POST_NAME_END.search(name.split()[-1]):
-            return name, _street_house(m)
-    return None, None
-
-
-def extract_street(text: str) -> tuple[str | None, str | None]:
+def _street_match(text: str) -> re.Match | None:
     m = _STREET_RE.search(text)
     pm = next((x for x in _STREET_POST_RE.finditer(text)
                if _POST_NAME_END.search(x.group("name").split()[-1])), None)
     # «Ленинский переулок 14 к2»: тип улицы стоит после названия — иначе «переулок 14 к2» прочитался бы как улица «14 к»
     if not m or (pm and pm.start() < m.start()):
-        return _street_postfix(text)
+        return pm
+    return m
+
+
+def extract_street(text: str) -> tuple[str | None, str | None]:
+    m = _street_match(text)
+    if not m:
+        return None, None
     name = re.sub(r"\s+", " ", m.group("name")).strip(" .-")
     if len(name) < 3:
         return None, None
     return name, _street_house(m)
+
+
+_AREA_NOTATION = re.compile(r"(?<=\d)[^\S\r\n]*(?:[мm][^\S\r\n]*[2²]|кв\.?[^\S\r\n]*м)(?!\w)", re.I)
+_CORPUS_NOTATION = re.compile(r"\d[^\S\r\n]*,?[^\S\r\n]*(?:корпус|корп\.?|к\.?)[^\S\r\n]*\d", re.I)
+_ADDRESS_START = re.compile(r"^[^\w\n]*(?P<label>адрес\s*:\s*)?", re.I)
+
+
+def comparison_notation(text: str | None, street: str | None = None) -> str:
+    """Приводит к одному виду запись корпуса и м², сохраняя числовые значения."""
+    text = _AREA_NOTATION.sub(" м2", text or "")
+    if not _CORPUS_NOTATION.search(text):
+        return text
+    street = words(street)
+    out = []
+    for line in text.splitlines(keepends=True):
+        if _CORPUS_NOTATION.search(line):
+            match = _street_match(line)
+            offset = 0
+            if not match or not match["corpus"]:
+                begin = _ADDRESS_START.match(line)
+                start = begin.end()
+                if begin["label"] or (street and words(line[start:]).startswith(street + " ")):
+                    match = _street_match("ул. " + line[start:])
+                    offset = start - len("ул. ")
+            if match and match["house"] and match["corpus"]:
+                left, right = match.start("house") + offset, match.end("corpus") + offset
+                line = line[:left] + _street_house(match) + line[right:]
+        out.append(line)
+    return "".join(out)
 
 
 # ─── тип, сделка, запрос ───────────────────────────────────────────────────

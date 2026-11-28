@@ -161,11 +161,11 @@ DETAIL = ("Двухкомнатная квартира на Домбайской
 
 def test_recheck_links_one_photo_with_property_text_and_queues_weak_matches(conn):
     a = listing(conn, "79000000001", media=("a", "b"), price=6800000)
-    b = listing(conn, "79000000002", media=("a",), price=7400000)
+    b = listing(conn, "79000000002", media=("a",), price=7100000)
     c = listing(conn, "79000000003", media=("a", "c"))
     rejected = listing(conn, "79000000004", media=("a",))
     wrong_floor = listing(conn, "79000000005", floor=17, media=())
-    for lid, phone, price in ((a, "79000000001", "6 800 000"), (b, "79000000002", "7 400 000"),
+    for lid, phone, price in ((a, "79000000001", "6 800 000"), (b, "79000000002", "7 100 000"),
                               (rejected, "79000000004", "6 800 000")):
         conn.execute("UPDATE listings SET description=? WHERE id=?", (f"{DETAIL} Цена {price} руб. {phone}", lid))
     conn.execute("UPDATE listings SET first_seen=1 WHERE id=?", (a,))

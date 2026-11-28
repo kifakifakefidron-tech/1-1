@@ -23,6 +23,19 @@
 .dp-ai small { color: var(--ink-2); font-size: 13px; line-height: 1.45; }
 .dp-ai .dp-ai-confidence { color: var(--ink-3); font-size: 12px; }
 .dp-ai .dp-ai-fresh { color: var(--gold); font-weight: 600; }
+.dp-ai-actions, .dp-training-counts { display: flex; flex-wrap: wrap; gap: 8px; }
+.dp-ai-actions .chip { min-height: 38px; }
+.dp-ai .dp-ai-hold { margin-top: 3px; font-weight: 600; }
+.dp-training { margin: 0 0 12px; }
+.dp-training p { margin: 6px 0 0; }
+.dp-explanation { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); color: var(--ink-2); }
+.dp-explanation summary { cursor: pointer; color: var(--gold); font-weight: 600; }
+.dp-explanation > label { display: block; margin: 10px 0 6px; font-size: 14px; }
+.dp-explanation textarea, .dp-explanation select { border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px;
+  background: var(--paper); color: var(--ink); font: inherit; }
+.dp-explanation textarea { box-sizing: border-box; display: block; width: 100%; resize: vertical; }
+.dp-explanation-options { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 8px 0; font-size: 14px; }
+.dp-explanation-options input { accent-color: var(--gold); }
 .dp-ai.repeat, .dp-ai.market { border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
 .dp-ai.diff { border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
 .dp-ai-stats:empty { display: none; }

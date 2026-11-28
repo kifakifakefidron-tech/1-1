@@ -353,7 +353,8 @@ CREATE TABLE IF NOT EXISTS auto_reviews (
 CREATE TABLE IF NOT EXISTS dup_pairs (
     id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, kind TEXT NOT NULL, score REAL, why TEXT,
     status TEXT NOT NULL DEFAULT 'open', keep_id INTEGER, drop_id INTEGER, undo TEXT, ai TEXT,
-    created_at INTEGER NOT NULL, decided_at INTEGER, user_id INTEGER, returned_decision_at INTEGER, UNIQUE (a, b)
+    created_at INTEGER NOT NULL, decided_at INTEGER, user_id INTEGER, returned_decision_at INTEGER,
+    learning_slot INTEGER, UNIQUE (a, b)
 );
 CREATE TABLE IF NOT EXISTS dup_review_actions (
     id INTEGER PRIMARY KEY, pair_id INTEGER NOT NULL, ts INTEGER NOT NULL, user_id INTEGER,
@@ -476,6 +477,7 @@ MIGRATIONS = [
     ("clients", "stage_manual", "INTEGER NOT NULL DEFAULT 0"),   # этап двигали руками — сервис сам не двигает   # уникальные открытия клиентом (устройство в день)
     ("listings", "phone_roles", "TEXT"),       # {"+7…": "text" | "sender"} — номер в тексте / прислал в чат
     ("dup_pairs", "returned_decision_at", "INTEGER"),
+    ("dup_pairs", "learning_slot", "INTEGER"),  # 0 — вручную, 1 — выбрана для проверки ИИ, 2 — проверена
     ("listings", "multi_units", "INTEGER"),
     ("listings", "price_doubt", "INTEGER"),
     ("listings", "price_gap_reviewed", "TEXT"),

@@ -24,7 +24,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from . import (accounts, agent, autolearn, callcheck, bankrates, brain, buyers, clients, dashboard, config, db, districtmap, geo, geocode, hooks, ingest, learning, mailer, notices, parser,
-               dupreview, listing_video, market, notify, p0fix, payments, phonegroups, picks, planner, region, reqexport, search, settings, stats, tg, wappi, widgets, worklog)
+               dup_learning, dupreview, listing_video, market, notify, p0fix, payments, phonegroups, picks, planner, region, reqexport, search, settings, stats, tg, wappi, widgets, worklog)
 from .branding import partner_text
 from .rules import TYPE_LABELS
 
@@ -3362,14 +3362,18 @@ def api_admin_dups(request: Request, body: dict | None = None):
         except (TypeError, ValueError):
             return _err("Нет пары")
         if b.get("ai"):
-            suggest = dupreview.review_ai if config.DUP_AI_AUTO else dupreview.ask_ai
-            return JSONResponse(suggest(conn, pid))
+            return JSONResponse(dupreview.ask_ai(conn, pid))
         if b.get("split"):
             ok = dupreview.split(conn, pid, user["id"])
         else:
+            note = dup_learning.lesson(b.get("explanation"), b.get("field"), b.get("reuse_explanation"))
+            feedback = b.get("ai_feedback")
+            if feedback not in (None, "accepted", "rejected"):
+                return _err("Неизвестная оценка подсказки.")
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                res = dupreview.decide(conn, pid, str(b.get("verdict") or ""), user["id"], keep_id=b.get("keep_id"))
+                res = dupreview.decide(conn, pid, str(b.get("verdict") or ""), user["id"], keep_id=b.get("keep_id"),
+                                       lesson=note, ai_feedback=feedback, seen_verdict=b.get("seen_verdict"))
             if not res["ok"]:
                 return JSONResponse(res, status_code=409 if res.get("stale") else 400)
             _bump_cache()

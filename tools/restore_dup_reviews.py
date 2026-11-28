@@ -7,7 +7,7 @@ import time
 from collections import Counter
 from contextlib import closing
 
-from app import config, db, dupreview
+from app import db, dupreview
 
 
 def _restore_pair(conn, original):
@@ -71,8 +71,6 @@ def main():
     args = cli.parse_args()
     if args.hours < 1:
         cli.error("--hours должен быть больше нуля")
-    if config.DUP_AI_AUTO:
-        cli.exit(1, "Для ручной очереди установите DUP_AI_AUTO=0 для web и worker.\n")
     with closing(dupreview._retry_database(db.connect, wait_for_db=True)) as conn:
         restored = restore(conn, args.hours, until=args.until)
         print(json.dumps(restored, ensure_ascii=False, indent=2), flush=True)

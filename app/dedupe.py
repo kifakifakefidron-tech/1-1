@@ -81,14 +81,16 @@ def strip_price_notices(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if words(line) not in _PRICE_NOTICES)
 
 
-def text_twin(a: str | None, b: str | None, short_ok: bool = False) -> bool:
+def text_twin(a: str | None, b: str | None, short_ok: bool = False, *,
+              street_a: str | None = None, street_b: str | None = None) -> bool:
     """Фрагменты совпадают слово в слово, кроме нескольких чисел (и слов вроде «млн»): цену поменяли, остальное — то же.
     short_ok — короткий текст («ЖК Абрикосово, евро-2, 6 млн») тоже, если вызывающий проверил место и цену."""
     import difflib
     # 24.10j (Артём): дубль — если совпадают номера В ТЕКСТЕ (кто переслал — неважно). Номера — часть текста: другой номер в тексте —
     # другой агент, отдельная карточка; номеров нет в обоих — совпадает сам текст
     from .phonegroups import canon_set   # 25.10: номера одного агента (phonegroups) — один номер
-    a, b = strip_price_notices(a or ""), strip_price_notices(b or "")
+    a, b = (strip_price_notices(rules.comparison_notation(text, street))
+            for text, street in ((a, street_a), (b, street_b)))
     la, lb = len(_words_list(a or "")), len(_words_list(b or ""))
     if min(la, lb) < (4 if short_ok else 12) or abs(la - lb) > 8:   # 26.10: коротко или длина сильно разная — дальше не считаем
         return False
@@ -122,9 +124,9 @@ def text_twin(a: str | None, b: str | None, short_ok: bool = False) -> bool:
 
 
 @functools.lru_cache(maxsize=8192)
-def price_revision_key(fragment: str, deal: str, price: int | None) -> tuple[str, str] | None:
+def price_revision_key(fragment: str, deal: str, price: int | None, street: str | None = None) -> tuple[str, str] | None:
     """Сопоставимая подпись, если подтверждена ровно одна цена объекта."""
-    text = rules.normalize_digits(strip_price_notices(fragment))
+    text = rules.normalize_digits(strip_price_notices(rules.comparison_notation(fragment, street)))
     span = rules.explicit_price_span(text, deal)
     if not span or span[0] != price:
         return None
@@ -163,11 +165,11 @@ def latest_version_send(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
     return ts if ts is not None else (row["last_seen"] or row["description_ts"] or row["first_seen"] or 0)
 
 
-def is_price_revision(fragment: str, price: int | None, row: sqlite3.Row) -> bool:
+def is_price_revision(fragment: str, price: int | None, row: sqlite3.Row, street: str | None = None) -> bool:
     if not price or price == row["price"] or row["price_doubt"]:
         return False
-    signature = price_revision_key(fragment, row["deal"], price)
-    return bool(signature and signature == price_revision_key(row["fragment"] or "", row["deal"], row["price"]))
+    signature = price_revision_key(fragment, row["deal"], price, street)
+    return bool(signature and signature == price_revision_key(row["fragment"] or "", row["deal"], row["price"], row["street"]))
 
 
 def same_object(o: ParsedObject, row: sqlite3.Row) -> tuple[bool, str]:
@@ -201,22 +203,23 @@ def same_object(o: ParsedObject, row: sqlite3.Row) -> tuple[bool, str]:
     if (phones_row & phones_new and o.type in ("flat", "new", "room") and floor
             and ((street and house and area) or (cx and rooms and o.area and o.area == row["area"]))
             and (phones_row == phones_new or (row["source"] == "chat" and not row["owner_user_id"]))):
-        if is_price_revision(o.fragment, o.price, row):
+        if is_price_revision(o.fragment, o.price, row, o.street):
             return True, PRICE_REVISION_MATCH
         if (street and house and o.price == row["price"] and not row["price_doubt"]
                 and (has_price_notice(o.fragment) or has_price_notice(row["fragment"] or ""))):
-            key = price_revision_key(o.fragment, o.deal, o.price)
-            if key is not None and key == price_revision_key(row["fragment"] or "", row["deal"], row["price"]):
+            key = price_revision_key(o.fragment, o.deal, o.price, o.street)
+            if key is not None and key == price_revision_key(row["fragment"] or "", row["deal"], row["price"], row["street"]):
                 return True, "тот же текст с пометкой об изменении цены"
     if phones_row != phones_new:
         return False, "другой агент"
     if o.article and o.article == row["article"] and phones_row:
         return True, "тот же артикул и контакт"
-    if text_twin(o.fragment, row["fragment"]):
+    streets = {"street_a": o.street or row["street"], "street_b": row["street"] or o.street}
+    if text_twin(o.fragment, row["fragment"], **streets):
         return True, "тот же текст, другая цена"
     detailed = (street and house) or (rooms and floor and area)
     if detailed and (cx or street) and _close(o.price, row["price"], 0.10, 0) and text_twin(
-            o.fragment, row["fragment"], short_ok=True):
+            o.fragment, row["fragment"], short_ok=True, **streets):
         return True, "тот же короткий текст и характеристики"
     return False, "отдельное объявление"
 

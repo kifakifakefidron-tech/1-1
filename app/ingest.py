@@ -488,7 +488,7 @@ def save_object(conn: sqlite3.Connection, o: parser.ParsedObject, message_id: in
         new_price = confirmed_price = False
         exact_revision = why == dedupe.PRICE_REVISION_MATCH
         stale_revision = (ts <= dedupe.price_revision_time(conn, match) if exact_revision else
-                          why == "repost" and dedupe.is_price_revision(o.fragment, d["price"], match))
+                          why == "repost" and dedupe.is_price_revision(o.fragment, d["price"], match, o.street))
         # Акт 14.10, Б2: повтор другого типа/комнатности, с ценой «под вопросом» или дальше 25 % от прежней —
         # цену карточки не перебивает (обычно это чужой объект, склеенный по похожему тексту)
         other = ((d.get("type") and cur_d.get("type") and d["type"] != cur_d["type"] and {d["type"], cur_d["type"]} != {"flat", "new"})
