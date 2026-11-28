@@ -477,7 +477,7 @@ MIGRATIONS = [
     ("clients", "stage_manual", "INTEGER NOT NULL DEFAULT 0"),   # этап двигали руками — сервис сам не двигает   # уникальные открытия клиентом (устройство в день)
     ("listings", "phone_roles", "TEXT"),       # {"+7…": "text" | "sender"} — номер в тексте / прислал в чат
     ("dup_pairs", "returned_decision_at", "INTEGER"),
-    ("dup_pairs", "learning_slot", "INTEGER"),  # 0 — вручную, 1 — выбрана для проверки ИИ, 2 — проверена
+    ("dup_pairs", "learning_slot", "INTEGER"),  # 1 — выбрана для проверки ИИ, 2 — проверена, NULL и прежние 0 — ожидают проверки
     ("listings", "multi_units", "INTEGER"),
     ("listings", "price_doubt", "INTEGER"),
     ("listings", "price_gap_reviewed", "TEXT"),

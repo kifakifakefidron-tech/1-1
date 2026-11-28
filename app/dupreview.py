@@ -48,7 +48,6 @@ PRICE_GAP_LIMIT = offers.REVIEW_PRICE_GAP
 _PRICE_OK = (f"(COALESCE(a.price,0)<=0 OR COALESCE(b.price,0)<=0 OR COALESCE(a.price_doubt,0)<>0"
              f" OR COALESCE(b.price_doubt,0)<>0 OR ABS(a.price-b.price)<{PRICE_GAP_LIMIT})")
 _PRICE_GAP_REASON = "Разница подтверждённых цен от 400 000 ₽. Пара исключена из спорных."
-_NEXT_LEARNED_SLOT = "dup_next_learning_slot"
 _AI_ACTIONS = ("repeat", "diff", "market", "linked")
 _AI_VERDICTS = (*_AI_ACTIONS, "unsure")
 _OFFER_VERDICTS = ("market", "linked")
@@ -1197,7 +1196,7 @@ def _pair_details(p, a, b, revision, answers):
             "why": json.loads(p["why"] or "[]"), "status": p["status"], "score": p["score"],
             "ai": ai if ai.get("verdict") in _AI_VERDICTS else None, "decided_at": p["decided_at"],
             "ai_applied": bool(ai.get("applied") and p["status"] == ai.get("verdict") and not p["user_id"]),
-            "manual_override": p["status"] == "open" and bool(p["user_id"]),
+            "manual_override": p["status"] == "open" and (bool(p["user_id"]) or p["returned_decision_at"] is not None),
             "learning_slot": p["learning_slot"], "answers": answers,
             "same_address": bool(all(address_a[:2]) and address_a == address_b and not address_a[2]),
             "same_text_notation": bool(text_a and text_a == text_b),
@@ -2637,7 +2636,7 @@ def auto_price_review(conn, limit: int = 8, budget_s: float = 8.0) -> dict:
 
 
 def _learned_review_ids(conn: sqlite3.Connection, limit: int) -> list[int]:
-    """Резервирует каждую вторую пару для DeepSeek. Выбор сохраняется при повторе запуска."""
+    """Резервирует открытые пары, включая пропущенные старым авторазбором."""
     covered = _covered_pairs(conn)
     db.flush(conn)
 
@@ -2645,43 +2644,31 @@ def _learned_review_ids(conn: sqlite3.Connection, limit: int) -> list[int]:
         conn.execute("BEGIN IMMEDIATE")
         if not dup_learning.progress(conn)["ready"]:
             return []
-        next_slot = int(db.get_state(conn, _NEXT_LEARNED_SLOT, "0"))
-        rows = conn.execute(f"""SELECT p.id,p.learning_slot FROM dup_pairs p JOIN listings a ON a.id=p.a
+        rows = conn.execute(f"""SELECT p.id FROM dup_pairs p JOIN listings a ON a.id=p.a
             JOIN listings b ON b.id=p.b WHERE p.status='open' AND a.is_active=1 AND b.is_active=1 AND {_PRICE_OK}
              AND COALESCE(p.user_id,0)=0 AND p.returned_decision_at IS NULL
-             AND (p.learning_slot IS NULL OR p.learning_slot=1 OR (p.learning_slot=2 AND
-                 CASE WHEN json_valid(p.ai) THEN json_extract(p.ai,'$.manual_reason')=?
-                       AND json_type(p.ai,'$.confidence') IN ('integer','real')
-                       AND json_extract(p.ai,'$.confidence')>? END))
              AND p.id NOT IN (SELECT value FROM json_each(?))
              AND CASE WHEN NOT json_valid(p.ai) THEN 1 WHEN json_extract(p.ai,'$.pending')
-                      THEN COALESCE(json_extract(p.ai,'$.ts'),0)<=? ELSE 1 END
-            ORDER BY p.learning_slot DESC,MAX(a.first_seen,b.first_seen) DESC,p.score DESC,p.id LIMIT ?""",
-            (_OLD_LEARNED_CONFIDENCE_REASON, dup_learning.CONFIDENCE, covered,
-             int(time.time()) - _AI_LEASE_SECONDS, limit * 2)).fetchall()
-        selected, assigned = [], []
-        for pid, slot in rows:
-            if slot is None:
-                slot, next_slot = next_slot, 1 - next_slot
-                assigned.append((slot, pid))
-            elif slot == 2:
-                slot = 1
-                assigned.append((slot, pid))
-            if slot == 1:
-                selected.append(pid)
-                if len(selected) == limit:
-                    break
-        if assigned:
-            conn.executemany("UPDATE dup_pairs SET learning_slot=? WHERE id=?", assigned)
-            conn.execute("""INSERT INTO state(key,value) VALUES (?,?)
-                            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (_NEXT_LEARNED_SLOT, str(next_slot)))
-        return selected
+                      THEN COALESCE(json_extract(p.ai,'$.ts'),0)<=?
+                      WHEN p.learning_slot IS NOT 2 OR json_extract(p.ai,'$.applied') IS NULL THEN 1
+                      ELSE json_extract(p.ai,'$.manual_reason')=?
+                           AND json_type(p.ai,'$.confidence') IN ('integer','real')
+                           AND json_extract(p.ai,'$.confidence')>? END
+            ORDER BY CASE WHEN json_valid(p.ai) THEN
+                json_extract(p.ai,'$.verdict') IN ('repeat','diff','market')
+                AND json_type(p.ai,'$.confidence') IN ('integer','real')
+                AND json_extract(p.ai,'$.confidence')>? AND json_extract(p.ai,'$.confidence')<=1
+                ELSE 0 END DESC, (p.learning_slot IS 1) DESC, p.id LIMIT ?""",
+            (covered, int(time.time()) - _AI_LEASE_SECONDS, _OLD_LEARNED_CONFIDENCE_REASON,
+             dup_learning.CONFIDENCE, dup_learning.CONFIDENCE, limit)).fetchall()
+        conn.executemany("UPDATE dup_pairs SET learning_slot=1 WHERE id=? AND learning_slot IS NOT 1", rows)
+        return [pid for (pid,) in rows]
 
     return _write_review(conn, reserve, wait_for_db=False)
 
 
 def auto_review(conn: sqlite3.Connection, limit: int = 12, budget_s: float = 12.0, *, learned: bool = False) -> dict:
-    """Проверяет открытые пары в фоне, начиная со свежих."""
+    """Разбирает открытые пары в фоне ограниченными порциями."""
     if not config.DEEPSEEK_API_KEY or _retry_pause(conn):
         return {}
     if learned and not dup_learning.progress(conn)["ready"]:

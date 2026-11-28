@@ -210,7 +210,8 @@
       const confidence = p.ai.confidence == null ? "" : `<small class="dp-ai-confidence">Уверенность модели ${percent(p.ai.confidence)}</small>`;
       const reason = p.ai.manual_reason || (p.manual_override ? "Пара возвращена на ручную проверку."
         : !data.training?.ready ? "До набора примеров решение подтверждает администратор."
-        : p.learning_slot === 1 ? "Пара выбрана для фоновой проверки." : "Эта пара оставлена для ручной проверки.");
+        : p.learning_slot === 2 && p.ai.applied === false ? "Эта пара оставлена для ручной проверки."
+          : "Пара ждёт фоновой проверки.");
       return `<div class="dp-ai ${p.ai.verdict}">${ic("sparkle")}<div class="dp-ai-copy">
         <span class="dp-ai-label">DeepSeek предлагает</span><strong>${verdict}</strong>
         ${kept ? `<small class="dp-ai-fresh">Свежая версия № ${kept} · ${esc(day(p.ai.keep_version_ts))}</small>` : ""}
@@ -379,7 +380,7 @@
     const active = training.ready && data.ai_enabled;
     const state = !data.ai_enabled ? "DeepSeek не подключён" : active ? "Авторазбор включён" : "Сбор примеров";
     const rule = active
-      ? `Авторазбор проверяет каждую вторую спорную пару и применяет решения при уверенности выше ${percent(training.confidence)}.`
+      ? `Авторазбор проверяет всю очередь спорных пар и применяет решения при уверенности выше ${percent(training.confidence)}.`
       : training.ready ? "Набор примеров готов."
         : `Авторазбор запустится после ${n0(training.required)} ручных решений по каждому варианту. Порог уверенности выше ${percent(training.confidence)}.`;
     return `<header class="dp-training-head">
