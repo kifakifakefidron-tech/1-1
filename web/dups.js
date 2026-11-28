@@ -12,14 +12,13 @@
   const TYPES = { flat: "Квартира", new: "Квартира", room: "Комната", house: "Дом", land: "Участок", commercial: "Коммерция" };
   const KIND_ROOM = { studio: "студия", euro: "евро", mini: "мини" };
 
-  let tab = "open", pane = "fields", data = null, pairs = [], busy = false, loading = false;
+  let tab = "open", data = null, pairs = [], busy = false, loading = false;
   const skipped = new Set();
   const aiInFlight = new Set();
   const aiErrors = new Map();
   const corrections = new Map();
   const explanationDrafts = new Map();
   const answerDrafts = new Map();
-  const stacked = matchMedia("(max-width: 900px)");
   const KEYS = { "1": "repeat", "2": "diff", "3": "market", ArrowRight: "skip" };
   const comparing = () => tab === "open" || tab === "price";
   const AI_LABELS = {
@@ -99,13 +98,16 @@
     }).filter(Boolean);
   }
 
-  function side(c, marked) {
+  function side(c, marked, selected) {
     const used = [c.favorites && `в избранном у ${c.favorites}`, c.clients && `у клиентов: ${c.clients}`,
       c.picks && `в подборках: ${c.picks}`].filter(Boolean);
     return `<article class="dp-side" data-id="${c.id}">
+      <label class="dp-keep" title="Оставить карточку № ${c.id}">
+        <input type="radio" name="dpKeep" value="${c.id}"${selected === c.id ? " checked" : ""}>
+        <span>Оставить № ${c.id}</span><b>${esc(mln(c.price, c.deal))}</b>
+      </label>
       <a class="dp-title" href="/?open=${c.id}">${esc(c.title || `Объект ${c.id}`)}</a>
-      <div class="dp-price">${esc(mln(c.price, c.deal))}</div>
-      <p class="dp-meta">№ ${c.id} · впервые ${esc(day(c.first_seen))} · последнее ${esc(day(c.last_seen))}
+      <p class="dp-meta">Впервые ${esc(day(c.first_seen))} · последнее ${esc(day(c.last_seen))}
         · присылали ${n0(c.seen_count)} раз${c.chat ? ` · ${esc(c.chat)}` : ""}</p>
       ${used.length ? `<p class="dp-used">${used.map(esc).join(" · ")}</p>` : ""}
       <div class="dp-text">${marked}</div>
@@ -145,40 +147,36 @@
   function pairHTML(p, selected) {
     const [ma, mb] = p.same_text_notation ? [esc(p.a.text), esc(p.b.text)] : diffMarks(p.a.text || "", p.b.text || "");
     const R = rows(p.a, p.b, p.area_in_tolerance, p.same_address);
-    const keep = (c) => `<label class="dp-keep" title="Оставить карточку № ${c.id}">
-      <input type="radio" name="dpKeep" value="${c.id}"${selected === c.id ? " checked" : ""}>
-      <span>Оставить № ${c.id}</span><b>${esc(mln(c.price, c.deal))}</b>
-    </label>`;
     return `<section class="dp-pair" data-anchor="${p.a.id}" data-pid="${p.id}">
       <header class="dp-head">
         <span class="mark">${esc(p.kind_label)}</span>
         <span class="dp-count">Пар в очереди: ${n0(data.counts[tab])}</span>
       </header>
-      <div class="dp-keeps" role="group" aria-label="Карточка, которая останется после объединения">${keep(p.a)}${keep(p.b)}</div>
-      <div class="dp-workspace" id="dpWorkspace">
-        <div class="dp-view" aria-label="Просмотр пары">
-          <button type="button" class="chip" data-pane="fields">Сравнение</button>
-          <button type="button" class="chip" data-pane="text">Тексты</button>
-          <button type="button" class="chip" data-pane="photos">Фото</button>
-          <button type="button" class="chip dp-mobile-ai" data-pane="ai">DeepSeek</button>
+      <div class="dp-workspace">
+        <div class="dp-content">
+          <section aria-labelledby="dpTextTitle">
+            <h2 id="dpTextTitle">Тексты объявлений</h2>
+            <div class="dp-sides" role="group" aria-label="Выбор карточки для объединения">${side(p.a, ma, selected)}${side(p.b, mb, selected)}</div>
+          </section>
+          <section aria-labelledby="dpPhotosTitle">
+            <h2 id="dpPhotosTitle">Фотографии</h2>
+            <div class="dp-sides">${photosHTML(p.a)}${photosHTML(p.b)}</div>
+          </section>
+          <section aria-labelledby="dpCompareTitle">
+            <h2 id="dpCompareTitle">Сравнение характеристик</h2>
+            <div class="dp-table"><div class="dp-tr dp-th"><span></span><span>Карточка № ${p.a.id}</span><span>Карточка № ${p.b.id}</span></div>
+              ${R.map((r) => `<div class="dp-tr ${r.cls}"><span>${esc(r.label)}</span><b>${esc(r.va ?? "не указано")}</b><b>${esc(r.vb ?? "не указано")}</b></div>`).join("")}
+            </div>
+            <p class="note dp-legend"><i class="eq"></i> совпало <i class="ne"></i> различается <i class="miss"></i> указано не у обоих
+              ${p.area_in_tolerance ? `<i class="near"></i> разница площади в пределах 2 м²` : ""}</p>
+            <div class="chips dp-why">${(p.why || []).map((w) => `<span class="chip">${esc(w)}</span>`).join("")}
+              ${p.shared_photos ? `<span class="chip">Совпали фото: ${n0(p.shared_photos)}</span>` : ""}</div>
+          </section>
         </div>
-        <div class="dp-pane" data-panel="fields" tabindex="0" aria-label="Сравнение характеристик">
-          <div class="dp-table"><div class="dp-tr dp-th"><span></span><span>Карточка № ${p.a.id}</span><span>Карточка № ${p.b.id}</span></div>
-            ${R.map((r) => `<div class="dp-tr ${r.cls}"><span>${esc(r.label)}</span><b>${esc(r.va ?? "не указано")}</b><b>${esc(r.vb ?? "не указано")}</b></div>`).join("")}
-          </div>
-          <p class="note dp-legend"><i class="eq"></i> совпало <i class="ne"></i> различается <i class="miss"></i> указано не у обоих
-            ${p.area_in_tolerance ? `<i class="near"></i> разница площади в пределах 2 м²` : ""}</p>
-          <div class="chips dp-why">${(p.why || []).map((w) => `<span class="chip">${esc(w)}</span>`).join("")}
-            ${p.shared_photos ? `<span class="chip">Совпали фото: ${n0(p.shared_photos)}</span>` : ""}</div>
-        </div>
-        <div class="dp-pane dp-sides" data-panel="text" tabindex="0" aria-label="Оригинальные объявления" hidden>${side(p.a, ma)}${side(p.b, mb)}</div>
-        <div class="dp-pane dp-sides" data-panel="photos" tabindex="0" aria-label="Фото объявлений" hidden>${photosHTML(p.a)}${photosHTML(p.b)}</div>
-        <aside class="dp-assistant" aria-label="Подсказка и пояснение">
-          <div class="dp-assist-scroll" tabindex="0" aria-label="Подсказка DeepSeek и пояснения">
-            <div id="dpAiNote" aria-live="polite">${aiHTML(p)}</div>
-            <div id="dpQuestion">${questionHTML(p)}</div>
-            ${explanationHTML(p)}
-          </div>
+        <aside class="dp-assistant" id="dpAssistant" aria-label="Подсказка DeepSeek и пояснение" tabindex="-1">
+          <div id="dpAiNote" aria-live="polite">${aiHTML(p)}</div>
+          <div id="dpQuestion">${questionHTML(p)}</div>
+          ${explanationHTML(p)}
           <div id="dpAssess">${assessHTML(p)}</div>
         </aside>
       </div>
@@ -187,6 +185,7 @@
         <button type="button" class="pill light dp-diff" data-v="diff"><kbd>2</kbd> Разные объекты</button>
         <button type="button" class="pill light dp-mkt" data-v="market"><kbd>3</kbd> Один объект · разные агенты</button>
         <button type="button" class="pill light dp-skip" data-v="skip"><kbd>→</kbd> Пропустить</button>
+        <button type="button" class="pill light dp-ai-jump" id="dpAiJump" aria-controls="dpAssistant">DeepSeek</button>
       </div>
     </section>`;
   }
@@ -258,10 +257,10 @@
     $("dpAiNote").innerHTML = aiHTML(p);
     $("dpQuestion").innerHTML = questionHTML(p);
     $("dpAssess").innerHTML = assessHTML(p);
-    const aiTab = $("dpWorkspace").querySelector('[data-pane="ai"]');
+    const jump = $("dpAiJump");
     const option = ["repeat", "diff", "market"].indexOf(p.ai?.verdict) + 1;
-    aiTab.textContent = p.ai?.question ? "Вопрос DeepSeek" : option ? `DeepSeek · ${option}` : "DeepSeek";
-    aiTab.classList.toggle("attention", Boolean(p.ai));
+    jump.textContent = p.ai?.question ? "Вопрос DeepSeek" : option ? `DeepSeek · ${option}` : "DeepSeek";
+    jump.classList.toggle("attention", Boolean(p.ai));
     updateActions();
   }
 
@@ -413,7 +412,6 @@
       review?.compared ? `Рекомендации совпали с вашими решениями в ${n0(review.agreed)} из ${n0(review.compared)} пар.` : "",
     ].filter(Boolean).join(" ");
     if (!document.activeElement || document.activeElement.id !== "dpGIn") $("dpGroups").innerHTML = groupsHTML(data.phone_groups || []);
-    fitWorkspace();
   }
 
   function renderComparison() {
@@ -428,27 +426,8 @@
       $("dpBody").insertAdjacentHTML("afterbegin", `<p class="note">Автоматически объединено версий <strong>${n0(data.price_auto)}</strong>
         · <button type="button" class="chip" data-tab="done">История решений</button></p>`);
     }
-    showPane();
     if (pair) renderAI(pair);
     updateActions();
-  }
-
-  function showPane() {
-    const board = $("dpWorkspace");
-    if (!board) return;
-    const view = !stacked.matches && pane === "ai" ? "fields" : pane;
-    for (const button of board.querySelectorAll("[data-pane]")) {
-      button.setAttribute("aria-pressed", String(button.dataset.pane === view));
-    }
-    for (const content of board.querySelectorAll("[data-panel]")) content.hidden = content.dataset.panel !== view;
-    board.querySelector(".dp-assistant").hidden = stacked.matches && view !== "ai";
-    board.classList.toggle("dp-showing-ai", view === "ai");
-  }
-
-  function fitWorkspace() {
-    if (!document.body.classList.contains("dp-comparing")) return;
-    const main = document.querySelector("main.dp");
-    main.style.setProperty("--dp-top", `${Math.max(0, main.getBoundingClientRect().top + window.scrollY)}px`);
   }
 
   function updateActions() {
@@ -527,7 +506,7 @@
   }
 
   document.addEventListener("click", async (e) => {
-    const t = e.target.closest("[data-tab], [data-v], [data-ai], [data-ai-feedback], [data-pane], [data-split], [data-reopen], [data-gdel], [data-reset]");
+    const t = e.target.closest("[data-tab], [data-v], [data-ai], [data-ai-feedback], #dpAiJump, [data-split], [data-reopen], [data-gdel], [data-reset]");
     if (!t || busy || loading) return;
     if (t.hasAttribute("data-reset")) { skipped.clear(); return load(); }
     if (t.dataset.gdel) {
@@ -536,15 +515,18 @@
       return saveGroups({ phone_groups: groupsText(G) }, "Группа убрана");
     }
     if (t.dataset.tab) { tab = t.dataset.tab; return load(); }
-    if (t.dataset.pane) { pane = t.dataset.pane; showPane(); return; }
+    if (t.id === "dpAiJump") {
+      const assistant = $("dpAssistant");
+      assistant.scrollIntoView({ block: "start" });
+      assistant.focus({ preventScroll: true });
+      return;
+    }
     if (t.dataset.v) return decide(t.dataset.v);
     if (t.dataset.aiFeedback) {
       const p = pairs[0];
       if (!p?.ai?.verdict) return;
       if (t.dataset.aiFeedback === "accepted") return decide(p.ai.verdict, "accepted");
       corrections.set(p.id, p.ai.verdict);
-      if (stacked.matches) pane = "ai";
-      showPane();
       renderAI(p);
       $("dpBody").querySelector(".dp-explanation").open = true;
       $("dpExplain").focus();
@@ -589,9 +571,6 @@
     const G = groupsText(data.phone_groups || []);
     saveGroups({ phone_groups: (G ? G + "\n" : "") + v }, "Группа добавлена");
   });
-  stacked.addEventListener("change", showPane);
-  new ResizeObserver(fitWorkspace).observe(document.querySelector("header.nav"));
-  window.addEventListener("resize", fitWorkspace);
   document.addEventListener("keydown", (e) => {
     const v = KEYS[e.key];
     if (!v || e.repeat || !comparing() || (e.target.closest("input, textarea, select, [contenteditable=true]")
