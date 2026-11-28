@@ -100,14 +100,14 @@
     }).filter(Boolean);
   }
 
-  function side(c, marked, selected) {
+  function side(c, marked, latest) {
     const used = [c.favorites && `в избранном у ${c.favorites}`, c.clients && `у клиентов: ${c.clients}`,
       c.picks && `в подборках: ${c.picks}`].filter(Boolean);
-    return `<article class="dp-side" data-id="${c.id}">
-      <label class="dp-keep" title="Оставить карточку № ${c.id}">
-        <input type="radio" name="dpKeep" value="${c.id}"${selected === c.id ? " checked" : ""}>
-        <span>Оставить № ${c.id}</span><b>${esc(mln(c.price, c.deal))}</b>
-      </label>
+    return `<article class="dp-side${latest ? " dp-side-latest" : ""}" data-id="${c.id}">
+      <div class="dp-version">
+        <span>Карточка № ${c.id}</span><b>${esc(mln(c.price, c.deal))}</b>
+        ${latest ? `<small>Останется при объединении · ${esc(day(c.version_ts))}</small>` : ""}
+      </div>
       <a class="dp-title" href="/?open=${c.id}">${esc(c.title || `Объект ${c.id}`)}</a>
       <p class="dp-meta">Впервые ${esc(day(c.first_seen))} · последнее ${esc(day(c.last_seen))}
         · присылали ${n0(c.seen_count)} раз${c.chat ? ` · ${esc(c.chat)}` : ""}</p>
@@ -146,7 +146,7 @@
     </details>`;
   }
 
-  function pairHTML(p, selected) {
+  function pairHTML(p) {
     const [ma, mb] = p.same_text_notation ? [esc(p.a.text), esc(p.b.text)] : diffMarks(p.a.text || "", p.b.text || "");
     const R = rows(p.a, p.b, p.area_in_tolerance, p.same_address);
     return `<section class="dp-pair" data-anchor="${p.a.id}" data-pid="${p.id}">
@@ -155,7 +155,7 @@
         <span class="dp-count">Пар в очереди: ${n0(data.counts[tab])}</span>
       </header>
       <div class="dp-acts" id="dpActions" role="group" aria-label="Решение по паре">
-        <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст выбранной карточки и объединить фото"><kbd>1</kbd> Один объект</button>
+        <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст самой свежей версии и объединить фото"><kbd>1</kbd> Один объект</button>
         <button type="button" class="pill light dp-diff" data-v="diff"><kbd>2</kbd> Разные объекты</button>
         <button type="button" class="pill light dp-mkt" data-v="market"><kbd>3</kbd> Один объект · разные агенты</button>
         <button type="button" class="pill light dp-skip" data-v="skip"><kbd>→</kbd> Пропустить</button>
@@ -165,7 +165,7 @@
         <div class="dp-content">
           <section aria-labelledby="dpTextTitle">
             <h2 id="dpTextTitle">Тексты объявлений</h2>
-            <div class="dp-sides" role="group" aria-label="Выбор карточки для объединения">${side(p.a, ma, selected)}${side(p.b, mb, selected)}</div>
+            <div class="dp-sides">${side(p.a, ma, p.latest_listing_id === p.a.id)}${side(p.b, mb, p.latest_listing_id === p.b.id)}</div>
           </section>
           <section aria-labelledby="dpPhotosTitle">
             <h2 id="dpPhotosTitle">Фотографии</h2>
@@ -192,11 +192,6 @@
     </section>`;
   }
 
-  function recommendedKeep(p) {
-    const lid = p.ai?.verdict === "repeat" ? p.ai.keep_id : null;
-    return lid === p.a.id || lid === p.b.id ? lid : null;
-  }
-
   function evidenceHTML(ai) {
     const citations = (ai?.evidence || []).filter(({ kind, left_line, right_line }) =>
       Object.hasOwn(AI_EVIDENCE_LABELS, kind) && Number.isInteger(left_line) && Number.isInteger(right_line));
@@ -210,7 +205,7 @@
   function aiHTML(p) {
     const verdict = AI_LABELS[p.ai?.verdict];
     if (verdict) {
-      const kept = recommendedKeep(p);
+      const kept = p.ai.verdict === "repeat" && p.ai.keep_id;
       const confidence = p.ai.confidence == null ? "" : `<small class="dp-ai-confidence">Уверенность модели ${Math.floor(p.ai.confidence * 100)}%</small>`;
       const reason = p.ai.manual_reason || (p.manual_override ? "Пара возвращена на ручную проверку."
         : !data.training?.ready ? "До набора примеров решение подтверждает администратор."
@@ -220,7 +215,7 @@
         ${kept ? `<small class="dp-ai-fresh">Свежая версия № ${kept} · ${esc(day(p.ai.keep_version_ts))}</small>` : ""}
         ${p.ai.why ? `<small>${esc(p.ai.why)}</small>` : ""}${confidence}${evidenceHTML(p.ai)}
         <small class="dp-ai-hold">${esc(reason)}</small>
-        ${corrections.has(p.id) ? "<small>Выберите правильный вариант внизу. Сохраним его как исправление.</small>" : ""}
+        ${corrections.has(p.id) ? "<small>Выберите правильный вариант сверху. Сохраним его как исправление.</small>" : ""}
       </div></div>`;
     }
     if (!data.ai_enabled) return "<p class=\"note\">DeepSeek не подключён.</p>";
@@ -315,12 +310,6 @@
       const choice = pairs[0];
       Object.assign(choice, { ai: p.ai, answers: p.answers });
       renderAI(choice);
-      const keep = recommendedKeep(choice);
-      const panel = $("dpAiNote").closest(".dp-pair");
-      if (keep && panel && !panel.querySelector('[name="dpKeep"]:checked')) {
-        const input = panel.querySelector(`[name="dpKeep"][value="${keep}"]`);
-        if (input) input.checked = true;
-      }
     }
   }
 
@@ -419,8 +408,7 @@
 
   function renderComparison() {
     const pair = pairs[0];
-    const selected = pair && $("dpBody").querySelector(`[data-pid="${pair.id}"] [name="dpKeep"]:checked`);
-    $("dpBody").innerHTML = pair ? pairHTML(pair, selected ? Number(selected.value) : recommendedKeep(pair)) : data.counts[tab]
+    $("dpBody").innerHTML = pair ? pairHTML(pair) : data.counts[tab]
       ? `<div class="dp-empty"><p>Остались пропущенные пары.</p><button type="button" class="pill" data-reset>Вернуться к пропущенным</button></div>`
       : tab === "price" && !data.price_scan_ready ? `<p class="dp-empty">Проверка опубликованных объявлений выполняется в фоне.</p>`
       : tab === "price" ? `<p class="dp-empty">${ic("check")} Нет пар, где отличается только цена.</p>`
@@ -496,15 +484,6 @@
     }
     const draft = explanationDrafts.get(p.id);
     if (draft?.text.trim()) Object.assign(body, { explanation: draft.text, field: draft.field, reuse_explanation: !draft.local });
-    if (v === "repeat") {
-      const selected = $("dpBody").querySelector('[name="dpKeep"]:checked');
-      if (!selected) {
-        toast("Выберите, какую карточку оставить.");
-        $("dpBody").querySelector('[name="dpKeep"]')?.focus();
-        return;
-      }
-      body.keep_id = Number(selected.value);
-    }
     busy = true;
     updateActions();
     const r = await call("/api/admin/dups", body);
@@ -591,8 +570,7 @@
   });
   document.addEventListener("keydown", (e) => {
     const v = KEYS[e.key];
-    if (!v || e.repeat || !comparing() || (e.target.closest("input, textarea, select, [contenteditable=true]")
-        && !(e.key === "1" && e.target.name === "dpKeep"))
+    if (!v || e.repeat || !comparing() || e.target.closest("input, textarea, select, [contenteditable=true]")
         || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
     e.preventDefault();
     decide(v);

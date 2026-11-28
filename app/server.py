@@ -3337,7 +3337,7 @@ def dups_page(request: Request, body: dict | None = None):
 
 
 def api_admin_dups(request: Request, body: dict | None = None):
-    """Очередь пар; POST {id, verdict: repeat|diff|market|reopen} сохраняет решение (repeat требует keep_id).
+    """Очередь пар; POST {id, verdict: repeat|diff|market|reopen} сохраняет решение.
     {id, split} — разделить старую склейку; {id, ai} — получить подсказку и применить подтверждённую цену.
     {id, question, answer} — записать уточнение и обновить подсказку.
     {phone_groups: текст} — номера одного агента (строка — группа), {phone_group_add: [номера]} — добавить группу."""
@@ -3379,7 +3379,7 @@ def api_admin_dups(request: Request, body: dict | None = None):
                 return _err("Неизвестная оценка подсказки.")
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                res = dupreview.decide(conn, pid, str(b.get("verdict") or ""), user["id"], keep_id=b.get("keep_id"),
+                res = dupreview.decide(conn, pid, str(b.get("verdict") or ""), user["id"],
                                        lesson=note, ai_feedback=feedback, seen_verdict=b.get("seen_verdict"))
             if not res["ok"]:
                 return JSONResponse(res, status_code=409 if res.get("stale") else 400)

@@ -17,7 +17,7 @@ from pathlib import Path
 from . import applet, config, db, dup_learning, geo, offers, rules
 from .branding import partner_text
 from .dedupe import (
-    _close, _house_eq, has_price_notice, latest_version_send, price_revision_key, price_revision_time, strip_price_notices, text_twin,
+    _close, _house_eq, has_price_notice, latest_version_send, price_revision_key, strip_price_notices, text_twin,
 )
 from .textnorm import words
 
@@ -273,6 +273,15 @@ def classify(a, b, info: dict | None = None) -> tuple[str, float, list[str]] | N
 
 def _pair_key(a: int, b: int) -> tuple[int, int]:
     return (a, b) if a < b else (b, a)
+
+
+def _publication_key(card, ts):
+    return ts or 0, card["first_seen"] or 0, card["id"]
+
+
+def _versions_by_publication(conn, rows):
+    dated = [(latest_version_send(conn, row), row) for row in rows]
+    return sorted(dated, key=lambda item: _publication_key(item[1], item[0]))
 
 
 def split(conn: sqlite3.Connection, pid: int, user_id: int = 0) -> bool:
@@ -535,17 +544,19 @@ def _decide(conn: sqlite3.Connection, pid: int, verdict: str, user_id: int, keep
             return {"ok": False, "stale": True, "error": _PRICE_GAP_REASON}
         if verdict in offers.LINK_STATUSES:
             from . import phonegroups
-            rows = conn.execute(f"""SELECT l.id, l.phones, l.phone_roles, l.ext_id, l.owner_user_id, l.deal, l.photos, l.seen_count
+            rows = conn.execute(f"""SELECT l.*
                 FROM dup_pairs p JOIN listings l ON l.id IN (p.a,p.b)
                 WHERE p.id=? AND p.status='open' {_ACTIVE_PAIR}""", (pid,)).fetchall()
             if len(rows) != 2:
                 return {"ok": False, "stale": True}
             a, b = rows
             if verdict == "repeat":
-                # При ручном объединении администратор подтверждает, что это версии одного объявления.
-                if type(keep_id) is not int or keep_id not in (a["id"], b["id"]):
-                    return {"ok": False, "error": "Выберите, какую карточку оставить."}
-                keep, drop = (a, b) if a["id"] == keep_id else (b, a)
+                if keep_id is None:
+                    (_, drop), (_, keep) = _versions_by_publication(conn, rows)
+                else:
+                    if type(keep_id) is not int or keep_id not in (a["id"], b["id"]):
+                        return {"ok": False, "error": "Карточка для объединения не входит в эту пару."}
+                    keep, drop = (a, b) if a["id"] == keep_id else (b, a)
                 _discard_stale_ai(conn, pid)
                 return _merge_repeat(conn, pid, keep, drop, user_id)
             if a["deal"] != b["deal"]:
@@ -897,8 +908,7 @@ def _apply_price_revisions(conn: sqlite3.Connection, key, members, why: str, now
         # Учитываем принятые решения и пары, по которым ждём подтверждения объединения.
         if _has_family_decision(conn, ids):
             return 0
-        timed = sorted(((latest_version_send(conn, row) if changed_price else (row["last_seen"] or 0), row) for row in rows),
-                       key=lambda entry: (entry[0], entry[1]["first_seen"], entry[1]["id"]))
+        timed = _versions_by_publication(conn, rows)
         latest_at, keep = timed[-1]
         if any(ts == latest_at and row["price"] != keep["price"] for ts, row in timed[:-1]):
             return 0
@@ -1092,7 +1102,7 @@ def _card(conn: sqlite3.Connection, lid: int, *, include_history: bool = True) -
         from . import config
         if config.FEED_PHONE:
             text_ph, text_from = [config.FEED_PHONE], "feed"
-    version_ts = price_revision_time(conn, r) if r["source"] == "chat" else r["last_seen"]
+    version_ts = latest_version_send(conn, r)
     contact_phones = list(dict.fromkeys(text_ph + sender + card_ph + [ph for ph, role in roles.items() if role == "text"]))
     return {"text_from": text_from, "sender_name": who,"id": r["id"], "title": r["title"], "text_phones": [_pretty(x) for x in text_ph], "raw_phones": contact_phones,
             "sender_phones": [_pretty(x) for x in sender[:20]], "type": r["type"], "deal": r["deal"], "price": r["price"],
@@ -1232,7 +1242,9 @@ def pairs(conn: sqlite3.Connection, status: str = "open", limit: int = 30, offse
         for card in (a, b):
             for field in ("title", "text", "chat", "sender_name"):
                 card[field] = partner_text(card[field])
-        out.append({**details, "a": a, "b": b, "keep": keep, "merged": p["status"] == "repeat" and bool(p["drop_id"])})
+        out.append({**details, "a": a, "b": b, "keep": keep,
+                    "latest_listing_id": _latest_card((a, b))["id"] if p["status"] == "open" else None,
+                    "merged": p["status"] == "repeat" and bool(p["drop_id"])})
     return {**_queue_data(conn, covered), "pairs": out}
 
 
@@ -1417,11 +1429,14 @@ def _ai_signature(cards) -> str:
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
 
+def _latest_card(cards):
+    return max(cards, key=lambda c: _publication_key(c, c["version_ts"]))
+
+
 def _with_recommended_keep(ai: dict, cards) -> dict:
     if ai.get("verdict") != "repeat":
         return ai
-    # Дата версии надёжнее даты последней пересылки старого текста.
-    kept = max(cards, key=lambda c: (c["version_ts"] or 0, c["first_seen"] or 0, c["id"]))
+    kept = _latest_card(cards)
     return {**ai, "keep_id": kept["id"], "keep_version_ts": kept["version_ts"]}
 
 
@@ -2067,13 +2082,9 @@ def _apply_exact_repeat(conn, pid, covered):
     if existing and (existing["status"] not in ("open", _UNCONFIRMED, "gone") or existing["user_id"]
                      or existing["id"] in covered):
         return False
-    if kind == "price_revision":
-        times = [latest_version_send(conn, row) for row in rows]
-        if times[0] == times[1]:
-            return False
-    else:
-        times = [(row["last_seen"] or 0, row["first_seen"] or 0, row["id"]) for row in rows]
-    keep, drop = (a, b) if times[0] > times[1] else (b, a)
+    (earlier, drop), (later, keep) = _versions_by_publication(conn, rows)
+    if kind == "price_revision" and earlier == later:
+        return False
     auto_kind = "auto_price_revision" if kind == "price_revision" else "auto_exact_repeat"
     reason = "Изменилась только цена" if kind == "price_revision" else "Описание и характеристики совпадают"
     why = json.dumps(["Совпал номер в объявлении или среди отправителей", reason], ensure_ascii=False)
@@ -2294,14 +2305,13 @@ def _apply_price_suggestion(conn, pid, result, *, refresh=False):
                 and ai.get("agent") == "same"):
             reason = _price_only_reason(conn, cards, ai)
             if reason is None:
-                dated = [(latest_version_send(conn, row), row) for row in rows]
-                if dated[0][0] == dated[1][0]:
+                (earlier, drop), (later, keep) = _versions_by_publication(conn, rows)
+                if earlier == later:
                     reason = "Нужно уточнить, какая версия цены появилась позже."
                 else:
-                    newer, older = sorted(dated, key=lambda item: item[0], reverse=True)
-                    saved = _merge_repeat(conn, pid, newer[1], older[1], 0)
+                    saved = _merge_repeat(conn, pid, keep, drop, 0)
                     if saved["ok"]:
-                        ai.update(applied=True, change="price_only", keep_id=saved["keep_id"], keep_version_ts=newer[0])
+                        ai.update(applied=True, change="price_only", keep_id=saved["keep_id"], keep_version_ts=later)
                         for key in ("manual_reason", "closure_reason", "question"):
                             ai.pop(key, None)
                         conn.execute("UPDATE dup_pairs SET kind='auto_price_revision',ai=? WHERE id=?",
@@ -2328,7 +2338,7 @@ def _save_ai_decision(conn, pid, ai, reason, *, learned=False):
     hold = "open" if learned else _UNCONFIRMED
     verdict = hold if reason else ai["verdict"]
     if verdict != "open":
-        saved = decide(conn, pid, verdict, keep_id=ai.get("keep_id"))
+        saved = decide(conn, pid, verdict)
         if saved.get("stale"):
             return {"ok": True, "stale": True}
         if not saved["ok"]:

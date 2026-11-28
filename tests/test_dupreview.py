@@ -2,7 +2,7 @@
 import json
 import time
 
-from app import accounts, config, db, dupreview, ingest, offers, search
+from app import accounts, config, db, dedupe, dupreview, ingest, offers, search
 
 A = "Продаётся 2-к квартира 58 м², 7/16 эт., ЖК Мозаика. Евроремонт, кухня-гостиная, вид на парк. 7,5 млн. 89181112233"
 B = "Срочно! Двушка в ЖК Мозаика, 7 этаж из 16, 58 кв.м. Хозяин снизил цену. Документы готовы. 7,3 млн. 89181112233"
@@ -58,7 +58,6 @@ def test_repeat_merges_into_selected_listing_and_can_be_reopened(tmp_path, monke
     conn.execute("INSERT INTO favorites (user_id, listing_id, created) VALUES (?, ?, ?)", (uid, c, int(time.time())))
     dupreview.run(conn)
     pid = dupreview.pairs(conn)["pairs"][0]["id"]
-    assert not dupreview.decide(conn, pid, "repeat")["ok"]
     assert not dupreview.decide(conn, pid, "repeat", keep_id=999)["ok"]
     before = conn.execute("SELECT price, description, phones, first_seen FROM listings WHERE id=?", (a,)).fetchone()
     assert dupreview.decide(conn, pid, "repeat", keep_id=a) == {
@@ -80,6 +79,25 @@ def test_repeat_merges_into_selected_listing_and_can_be_reopened(tmp_path, monke
     assert _active(conn) == [a, c]
     assert search.listing_detail(conn, a, False)["photos"] == []
     assert search.listing_detail(conn, c, False)["photos"] == [photo, photo]
+
+
+def test_manual_repeat_uses_latest_published_current_version_without_ai(conn):
+    fresh = _lid(_send(conn, A))
+    older = _lid(_send(conn, NO_FLOOR, "c2"))
+    for lid, first, publication, last in ((fresh, 10, 30, 30), (older, 20, 20, 90)):
+        conn.execute("UPDATE listings SET first_seen=?,last_seen=? WHERE id=?", (first, last, lid))
+        conn.execute("UPDATE listing_events SET ts=? WHERE listing_id=?", (publication, lid))
+    other_version = NO_FLOOR.replace("7,4 млн", "7,3 млн")
+    conn.execute("INSERT INTO listing_events(listing_id,ts,price,fragment_hash) VALUES (?,90,7300000,?)",
+                 (older, dedupe.fragment_hash(other_version)))
+    dupreview.run(conn)
+
+    pair = dupreview.pairs(conn)["pairs"][0]
+    assert pair["ai"] is None and pair["latest_listing_id"] == fresh
+    assert {card["id"]: card["version_ts"] for card in (pair["a"], pair["b"])} == {fresh: 30, older: 20}
+    assert dupreview.decide(conn, pair["id"], "repeat", user_id=1)["keep_id"] == fresh
+    assert _active(conn) == [fresh]
+    assert conn.execute("SELECT price FROM listings WHERE id=?", (fresh,)).fetchone()[0] == 7500000
 
 
 def test_repeat_keeps_confirmed_offer_from_another_agent():

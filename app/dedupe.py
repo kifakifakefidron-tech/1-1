@@ -150,11 +150,13 @@ def price_revision_time(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
 
 
 def latest_version_send(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
-    """Последняя отправка текста с текущей ценой, включая дословные пересылки."""
+    """Последняя публикация текущей версии карточки."""
+    if row["source"] != "chat":
+        return row["last_seen"] or row["first_seen"] or 0
     text_hash = fragment_hash(row["fragment"] or row["description"] or "")
     ts = conn.execute("""WITH version AS (
         SELECT e.ts,m.text_hash FROM listing_events e LEFT JOIN messages m ON m.id=e.message_id
-        WHERE e.listing_id=? AND e.fragment_hash=? AND e.price=?
+        WHERE e.listing_id=? AND e.fragment_hash=? AND e.price IS ?
     )
     SELECT MAX(ts) FROM (
         SELECT ts FROM version
@@ -162,7 +164,7 @@ def latest_version_send(conn: sqlite3.Connection, row: sqlite3.Row) -> int:
         SELECT e.ts FROM listing_events e JOIN messages m ON m.id=e.message_id
         WHERE e.listing_id=? AND e.match='repost' AND m.text_hash IN (SELECT text_hash FROM version)
     )""", (row["id"], text_hash, row["price"], row["id"])).fetchone()[0]
-    return ts if ts is not None else (row["last_seen"] or row["description_ts"] or row["first_seen"] or 0)
+    return ts if ts is not None else (row["description_ts"] or row["first_seen"] or row["last_seen"] or 0)
 
 
 def is_price_revision(fragment: str, price: int | None, row: sqlite3.Row, street: str | None = None) -> bool:
