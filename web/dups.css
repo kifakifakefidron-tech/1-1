@@ -1,5 +1,5 @@
 /* «Возможно, повтор» (/dups): сравнение двух объявлений */
-.dp { max-width: 1280px; margin: 0 auto; padding: 20px 16px 72px; }
+.dp { max-width: 1440px; margin: 0 auto; padding: 20px 16px 72px; }
 .dp-hero { display: flex; gap: 20px; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; margin: 8px 0 18px; }
 .dp-hero h1 { font: 600 34px/1.1 var(--head); margin: 0 0 8px; color: var(--ink); }
 .dp-lead { max-width: 760px; margin: 0; color: var(--ink-2); font-size: 15px; line-height: 1.55; }
@@ -31,9 +31,9 @@
 .dp-explanation { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); color: var(--ink-2); }
 .dp-explanation summary { cursor: pointer; color: var(--gold); font-weight: 600; }
 .dp-explanation > label { display: block; margin: 10px 0 6px; font-size: 14px; }
-.dp-explanation textarea, .dp-explanation select { border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px;
+.dp-explanation textarea, .dp-explanation select, .dp-question textarea { border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px;
   background: var(--paper); color: var(--ink); font: inherit; }
-.dp-explanation textarea { box-sizing: border-box; display: block; width: 100%; resize: vertical; }
+.dp-explanation textarea, .dp-question textarea { box-sizing: border-box; display: block; width: 100%; resize: vertical; }
 .dp-explanation-options { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 8px 0; font-size: 14px; }
 .dp-explanation-options input { accent-color: var(--gold); }
 .dp-ai.repeat, .dp-ai.market { border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
@@ -78,8 +78,6 @@
 .dp-ph img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: var(--line); }
 .dp-ph.none { display: flex; align-items: center; justify-content: center; height: 64px; border-radius: 8px;
   background: color-mix(in srgb, var(--ink) 5%, transparent); color: var(--ink-3); font-size: 13px; }
-.dp-ph em { position: absolute; right: 6px; bottom: 6px; padding: 2px 7px; border-radius: 99px; font-style: normal; font-size: 12px;
-  background: rgba(0, 0, 0, .55); color: #fff; }
 .dp-title { display: block; font-weight: 600; color: var(--ink); text-decoration: none; font-size: 15px; line-height: 1.35; }
 .dp-title:hover { color: var(--gold); }
 .dp-price { font: 600 22px/1.2 var(--head); color: var(--ink); margin: 4px 0; }
@@ -98,11 +96,10 @@
 .dp-phone span { font-size: 12px; color: var(--ink-3); }
 .dp-phone b { font: 600 17px/1.25 var(--head); color: var(--gold); letter-spacing: .01em; overflow-wrap: anywhere; }
 
-.dp-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; position: sticky; bottom: 12px; padding: 10px;
+.dp-acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px;
   border-radius: var(--r-lg); background: color-mix(in srgb, var(--paper) 88%, transparent); backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px); border: 1px solid var(--line); }
 .dp-acts .pill { display: inline-flex; gap: 8px; align-items: center; padding: 12px 20px; font-size: 15px; }
-.dp-merge-note { flex: 0 0 100%; margin: 0; padding: 1px 4px; color: var(--ink-2); font-size: 12px; line-height: 1.4; }
 .dp-acts .pill:disabled { opacity: .48; cursor: default; }
 .dp-acts .pill svg { width: 16px; height: 16px; }
 .dp-acts kbd { font: 600 11px/1 var(--body, inherit); padding: 3px 6px; border-radius: 5px; border: 1px solid currentColor; opacity: .85; }
@@ -126,9 +123,7 @@
   .dp-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
   .dp-tabs .chip { flex: none; }
   .dp-pair { padding: 14px 12px; }
-  .dp-sides { grid-template-columns: 1fr; }
   .dp-tr { grid-template-columns: 86px minmax(0, 1fr) minmax(0, 1fr); font-size: 13px; padding: 7px 8px; }
-  .dp-acts { bottom: calc(84px + env(safe-area-inset-bottom)); }   /* над нижней панелью меню */
   .dp-acts .pill { flex: 1 1 44%; min-height: 44px; text-align: left; padding: 8px; font-size: 12px; line-height: 1.2; }
   .dp-row { flex-wrap: wrap; }
   .dp-row-price .dp-row-t { flex-basis: 100%; }
@@ -153,3 +148,80 @@
 .dp-acts .dp-mkt { border-color: color-mix(in srgb, var(--gold) 45%, transparent); }
 /* 10.11: откуда номер, если его нет в куске текста объекта */
 .dp-phone small { font-size: 11px; color: var(--ink-3); }
+
+html:has(body.dp-comparing) { overflow: hidden; }
+.dp-comparing .dp {
+  box-sizing: border-box;
+  height: calc(100dvh - var(--dp-top, 0px) - var(--dp-rail-gap, 0px));
+  padding: 12px 16px 10px;
+}
+.dp-comparing #dpApp { height: 100%; display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
+.dp-comparing .dp-hero { margin: 0 0 10px; gap: 8px; align-items: center; }
+.dp-comparing .dp-hero h1 { font-size: clamp(23px, 2.4vw, 31px); margin: 0; }
+.dp-comparing .dp-lead { font-size: 13px; margin-top: 2px; }
+.dp-comparing .dp-hero .pill { padding: 8px 13px; }
+.dp-comparing .dp-tabs { margin-bottom: 8px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.dp-comparing .dp-tabs .chip { flex: none; }
+.dp-comparing .dp-pair {
+  height: 100%; box-sizing: border-box; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: 8px; padding: 10px 12px; min-height: 0;
+}
+.dp-keeps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.dp-keeps .dp-keep { margin: 0; min-height: 38px; padding: 5px 8px; }
+.dp-keeps input { flex: none; }
+.dp-keeps b { margin-left: auto; color: var(--ink); white-space: nowrap; }
+.dp-workspace {
+  min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(290px, 36%);
+  grid-template-rows: auto minmax(0, 1fr); gap: 7px 12px;
+}
+.dp-workspace [hidden] { display: none !important; }
+.dp-view { min-width: 0; display: flex; gap: 5px; flex-wrap: wrap; grid-column: 1; grid-row: 1; }
+.dp-view .chip[aria-pressed="true"] { color: var(--gold); border-color: var(--gold); }
+.dp-view .dp-mobile-ai { display: none; }
+.dp-pane, .dp-assist-scroll { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.dp-pane { grid-area: 2 / 1; padding-right: 4px; }
+.dp-pane .dp-table { margin: 0 0 6px; }
+.dp-pane .dp-tr { padding: 6px 9px; }
+.dp-pane.dp-sides { margin: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 8px; }
+.dp-pane .dp-side { padding: 10px; }
+.dp-pane .dp-text { max-height: none; overflow: visible; }
+.dp-pane .dp-ph { margin: 8px 0 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dp-pane .dp-ph a { display: block; min-width: 0; }
+.dp-assistant {
+  grid-area: 1 / 2 / 3; min-width: 0; min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px;
+  padding-left: 12px; border-left: 1px solid var(--line);
+}
+.dp-assist-scroll { padding-right: 4px; }
+.dp-assist-scroll .dp-ai { margin: 0; }
+.dp-assistant .dp-ai-actions .pill { min-height: 36px; padding: 7px 10px; font-size: 13px; }
+.dp-question {
+  margin: 8px 0; display: grid; gap: 6px; padding: 9px; border: 1px solid var(--line);
+  border-radius: var(--r-md); color: var(--ink); font-size: 14px;
+}
+.dp-question > span { color: var(--gold); font-size: 12px; font-weight: 700; }
+.dp-question > label { font-weight: 600; overflow-wrap: anywhere; }
+.dp-question .chip { justify-self: start; }
+.dp-assist-scroll .dp-explanation { margin-top: 8px; }
+.dp-assist-scroll .dp-explanation textarea, .dp-question textarea { font-size: 16px; }
+.dp-comparing .dp-acts .pill { min-height: 36px; padding: 8px 12px; }
+@media (max-width: 900px) {
+  .dp-workspace { grid-template-columns: minmax(0, 1fr); }
+  .dp-view .dp-mobile-ai { display: inline-flex; }
+  .dp-view .dp-mobile-ai.attention { color: var(--gold); }
+  .dp-assistant { grid-area: 2 / 1; padding-left: 0; border: 0; }
+}
+@media (max-width: 820px) {
+  .dp-comparing.has-rail .dp { --dp-rail-gap: calc(86px + env(safe-area-inset-bottom)); }
+  .dp-comparing .dp { padding: 8px 8px 5px; }
+  .dp-comparing .dp-hero { margin-bottom: 6px; }
+  .dp-comparing .dp-hero > .pill, .dp-comparing .dp-lead { display: none; }
+  .dp-comparing .dp-pair { padding: 7px 8px; gap: 6px; }
+  .dp-keeps .dp-keep { flex-wrap: wrap; gap: 4px; font-size: 12px; }
+  .dp-keeps b { margin-left: 0; }
+  .dp-view .chip { padding: 5px 8px; font-size: 12px; }
+  .dp-comparing .dp-acts { padding: 5px; gap: 4px; }
+  .dp-comparing .dp-acts .pill { min-height: 40px; padding: 5px 7px; }
+  .dp-pane .dp-tr { padding: 5px 6px; gap: 5px; grid-template-columns: 69px repeat(2, minmax(0, 1fr)); }
+  .dp-pane.dp-sides, .dp-pane .dp-phones { gap: 6px; }
+  .dp-pane .dp-text { font-size: 13px; }
+}

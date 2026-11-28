@@ -89,6 +89,8 @@ def examples(conn, profile: dict, *, exclude_pair: int | None = None) -> list[di
                 continue
             fields = FIELDS.get(note.get("field"), ())
             explanation = note.get("note") if not fields or any(f in common for f in fields) else None
+            answers = saved.get("answers") or ()
+            answer = answers[-1] if answers else None
             weights = {"улица": 2, "дом и корпус": 4, "номер квартиры": 4, "этаж": 3,
                        "общий контакт": 4, "совпало описание": 4, "совпали фото": 2}
             distance = sum(weights.get(k, 1) for k in common if profile[k] != previous[k])
@@ -97,6 +99,8 @@ def examples(conn, profile: dict, *, exclude_pair: int | None = None) -> list[di
                 continue
             ranked.append((similarity - distance + (5 if explanation else 0), rid,
                            {"ручное решение": label, "признаки": previous,
-                            **({"пояснение": explanation} if explanation else {})}))
+                            **({"пояснение": explanation} if explanation else {}),
+                            **({"уточнение администратора": {"вопрос": answer["question"], "ответ": answer["answer"]}}
+                               if answer else {})}))
         picked.extend(sorted(ranked, reverse=True)[:2])
     return [example for _, _, example in sorted(picked, reverse=True)]

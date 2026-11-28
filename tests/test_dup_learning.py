@@ -1,6 +1,6 @@
 import json
 
-from app import config, dup_learning, dupreview, llm, offers, rules
+from app import accounts, config, dedupe, dup_learning, dupreview, llm, offers, rules
 
 
 def card(conn, street, house, *, price=4_500_000, unit="м²", text_house=None):
@@ -108,3 +108,117 @@ def test_worker_waits_for_all_labels_and_then_uses_every_second_slot(conn, monke
     rows = conn.execute("""SELECT status,learning_slot,ai FROM dup_pairs WHERE id IN (?,?,?,?,?) ORDER BY id""", pending).fetchall()
     assert [tuple(r)[:2] for r in rows] == [("open", 0), ("repeat", 2), ("open", 0), ("open", 2), ("open", None)]
     assert "ниже 90%" in json.loads(rows[3]["ai"])["manual_reason"]
+
+
+def aviator(conn, price, ts, *, text_edit=None):
+    amount = f"{price:,}".replace(",", " ")
+    text = ("ЖК Авиатор\n1-комнатная квартира, 38 м², этаж 12/17.\n"
+            "Потолки 2,85 м, один собственник, вся сумма в ДКП. "
+            "Остаются мебель и техника. Два выхода на лоджию.\n"
+            f"Цена {amount} ₽")
+    if text_edit:
+        text = text.replace(*text_edit)
+    lid = conn.execute("""INSERT INTO listings(type,deal,rooms,area,floor,floors,complex,price,
+        title,fragment,phones,first_seen,last_seen) VALUES ('flat','sale',1,38,12,17,'Авиатор',?,
+        'Квартира',?,'["+79000000001"]',?,?)""", (price, text, ts, ts)).lastrowid
+    conn.execute("INSERT INTO listing_events(listing_id,ts,price,fragment_hash) VALUES (?,?,?,?)",
+                 (lid, ts, price, dedupe.fragment_hash(text)))
+    return lid
+
+
+def test_auto_price_revision_uses_fresh_source_before_training_ready(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    calls = []
+
+    def model(system, payload, max_tokens):
+        calls.append(json.loads(payload))
+        return {"object": "same", "agent": "same", "change": "price_only", "confidence": 0.90}
+
+    monkeypatch.setattr(llm, "ask_json", model)
+    old = aviator(conn, 5_000_000, 10)
+    fresh = aviator(conn, 4_700_000, 20, text_edit=("Два выхода", "Есть два выхода"))
+    conn.execute("UPDATE listings SET last_seen=30 WHERE id=?", (old,))
+    pid = pair(conn, old, fresh)
+    conn.execute("UPDATE dup_pairs SET status='unconfirmed' WHERE id=?", (pid,))
+    user = accounts.upsert_email_user(conn, "favorite@example.test")
+    conn.execute("INSERT INTO favorites(user_id,listing_id,created) VALUES (?,?,1)", (user["id"], old))
+    assert not dup_learning.progress(conn)["ready"]
+
+    assert dupreview.auto_price_review(conn) == {"checked": 1, "updated": 1, "retry": 0}
+    assert dupreview.auto_price_review(conn) == {}
+    assert len(calls) == 1
+    result = conn.execute("SELECT status,kind,keep_id,ai FROM dup_pairs WHERE id=?", (pid,)).fetchone()
+    assert tuple(result)[:3] == ("repeat", "auto_price_revision", fresh)
+    assert json.loads(result["ai"])["keep_version_ts"] == 20
+    assert tuple(conn.execute("SELECT is_active,price FROM listings WHERE id=?", (fresh,)).fetchone()) == (1, 4_700_000)
+    assert conn.execute("SELECT merged_into FROM listings WHERE id=?", (old,)).fetchone()[0] == fresh
+    assert conn.execute("SELECT listing_id FROM favorites WHERE user_id=?", (user["id"],)).fetchone()[0] == fresh
+
+
+def test_auto_price_revision_holds_low_confidence_and_changes_to_property(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    for confidence, edit, reason in (
+        (0.89, None, "90%"),
+        (0.99, ("2,85 м", "2,90 м"), "числовые данные"),
+        (0.99, ("Остаются мебель и техника", "Квартира без мебели и техники"), "условия"),
+    ):
+        monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
+            "object": "same", "agent": "same", "change": "price_only", "confidence": confidence,
+        })
+        a = aviator(conn, 5_000_000, 10)
+        b = aviator(conn, 4_700_000, 20, text_edit=edit)
+        pid = pair(conn, a, b)
+        result = dupreview.review_price_ai(conn, pid)
+        assert not result.get("price_updated") and reason in result["ai"]["manual_reason"]
+        assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (pid,)).fetchone()[0] == "open"
+        conn.execute("UPDATE listings SET is_active=0 WHERE id IN (?,?)", (a, b))
+    a = aviator(conn, 5_000_000, 10)
+    pair(conn, a, aviator(conn, 4_600_000, 20))
+    pair(conn, a, aviator(conn, 4_700_000, 20), returned=1)
+    assert dupreview.auto_price_review(conn) == {}
+
+
+def test_reviewer_answer_updates_hint_and_teaches_after_confirmation(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    question = "У обеих квартир окна выходят во двор?"
+    asked = []
+
+    def model(system, payload, max_tokens):
+        context = json.loads(payload)
+        asked.append(context)
+        if len(asked) == 1:
+            return {"object": "unknown", "agent": "same", "confidence": 0.65, "question": question}
+        return {"object": "same", "agent": "same", "confidence": 0.95}
+
+    monkeypatch.setattr(llm, "ask_json", model)
+    a = card(conn, "Домбайская", "59")
+    b = card(conn, "Домбайская", "59", unit=" м2")
+    pid = pair(conn, a, b)
+    assert dupreview.review_price_ai(conn, pid)["ai"]["question"] == question
+    assert not dupreview.answer_question(conn, pid, 7, "Другой вопрос?", "Да")["ok"]
+    answer = "Да, проверил. Окна обеих квартир выходят во двор."
+    saved = dupreview.answer_question(conn, pid, 7, question, answer)
+    assert saved["ok"] and saved["answers"][0]["answer"] == answer
+    assert dupreview.answer_question(conn, pid, 7, question, answer) == saved
+    assert dupreview.pairs(conn)["pairs"][0]["ai"] is None
+
+    revised = dupreview.review_price_ai(conn, pid)
+    assert revised["ai"]["verdict"] == "repeat" and not revised["ai"].get("question")
+    assert asked[-1]["ответы администратора по этой паре"] == [{"вопрос": question, "ответ": answer}]
+    assert dupreview.review_price_ai(conn, pid) == revised
+    assert dupreview.decide(conn, pid, "repeat", user_id=7, keep_id=b, ai_feedback="accepted")["ok"]
+    assert dupreview.pairs(conn, "done")["pairs"][0]["answers"] == saved["answers"]
+
+    other = pair(conn, card(conn, "Маяковского", "59"), card(conn, "Маяковского", "59"))
+    dupreview.review_price_ai(conn, other)
+    assert answer in json.dumps(asked[-1]["похожие ручные решения"], ensure_ascii=False)
+
+
+def test_uncertain_hint_asks_about_a_concrete_difference(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {"object": "unknown", "confidence": 0.6})
+    a = card(conn, "Домбайская", "59")
+    b = card(conn, "Домбайская", "59")
+    conn.execute("UPDATE listings SET floor=6 WHERE id=?", (b,))
+    result = dupreview.review_price_ai(conn, pair(conn, a, b))
+    assert result["ai"]["question"] == "На каком этаже находится объект в каждом объявлении?"

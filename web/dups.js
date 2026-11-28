@@ -12,12 +12,14 @@
   const TYPES = { flat: "Квартира", new: "Квартира", room: "Комната", house: "Дом", land: "Участок", commercial: "Коммерция" };
   const KIND_ROOM = { studio: "студия", euro: "евро", mini: "мини" };
 
-  let tab = "open", data = null, pairs = [], busy = false, loading = false;
+  let tab = "open", pane = "fields", data = null, pairs = [], busy = false, loading = false;
   const skipped = new Set();
-  let aiInFlight = false;
+  const aiInFlight = new Set();
   const aiErrors = new Map();
   const corrections = new Map();
   const explanationDrafts = new Map();
+  const answerDrafts = new Map();
+  const stacked = matchMedia("(max-width: 900px)");
   const KEYS = { "1": "repeat", "2": "diff", "3": "market", ArrowRight: "skip" };
   const comparing = () => tab === "open" || tab === "price";
   const AI_LABELS = {
@@ -97,17 +99,10 @@
     }).filter(Boolean);
   }
 
-  function side(c, marked, selected) {
-    const ph = (c.photos || []).slice(0, 4);
+  function side(c, marked) {
     const used = [c.favorites && `в избранном у ${c.favorites}`, c.clients && `у клиентов: ${c.clients}`,
       c.picks && `в подборках: ${c.picks}`].filter(Boolean);
     return `<article class="dp-side" data-id="${c.id}">
-      <label class="dp-keep">
-        <input type="radio" name="dpKeep" value="${c.id}"${selected === c.id ? " checked" : ""}>
-        <span>Оставить эту карточку</span>
-      </label>
-      <div class="dp-ph${ph.length ? "" : " none"}">${ph.length ? ph.map((u) => `<img src="${esc(u)}" alt="" loading="lazy">`).join("")
-        : "<span>Фото нет</span>"}${(c.photos || []).length > 4 ? `<em>+${c.photos.length - 4}</em>` : ""}</div>
       <a class="dp-title" href="/?open=${c.id}">${esc(c.title || `Объект ${c.id}`)}</a>
       <div class="dp-price">${esc(mln(c.price, c.deal))}</div>
       <p class="dp-meta">№ ${c.id} · впервые ${esc(day(c.first_seen))} · последнее ${esc(day(c.last_seen))}
@@ -116,8 +111,18 @@
       <div class="dp-text">${marked}</div>
       <div class="dp-phones">
         <div class="dp-phone"><span>Номер в объявлении</span><b>${(c.text_phones || []).map(esc).join(", ") || "в тексте нет"}</b>${c.text_from === "card" ? `<small>в общей части сообщения</small>` : c.text_from === "catalog" || c.text_from === "feed" ? `<small>контакт из каталога</small>` : ""}</div>
-        <div class="dp-phone snd"><span>Прислал в чат</span><b>${(c.sender_phones || []).slice(0, 2).map(esc).join(", ") || (c.sender_name ? esc(c.sender_name) : "не виден")}</b>${!(c.sender_phones || []).length && c.sender_name ? `<small>номер в чате скрыт</small>` : ""}</div>
+        <div class="dp-phone snd"><span>Прислал в чат</span><b>${(c.sender_phones || []).map(esc).join(", ") || (c.sender_name ? esc(c.sender_name) : "не виден")}</b>${!(c.sender_phones || []).length && c.sender_name ? `<small>номер в чате скрыт</small>` : ""}</div>
       </div>
+    </article>`;
+  }
+
+  function photosHTML(card) {
+    const photos = (card.photos || []).filter((url) => /^https?:\/\/|^\/(?!\/)/i.test(url));
+    return `<article class="dp-side">
+      <a class="dp-title" href="/?open=${card.id}">Карточка № ${card.id} · ${n0(photos.length)} фото</a>
+      <div class="dp-ph${photos.length ? "" : " none"}">${photos.length ? photos.map((url, i) =>
+        `<a href="${esc(url)}" target="_blank" rel="noopener" aria-label="Открыть фото ${i + 1}"><img src="${esc(url)}" alt="" loading="lazy"></a>`).join("")
+        : "<span>Фото нет</span>"}</div>
     </article>`;
   }
 
@@ -126,7 +131,7 @@
     const fields = [["", "Вся пара"], ["address", "Адрес"], ["area", "Площадь"], ["layout", "Этаж и планировка"],
       ["price", "Цена"], ["contact", "Контакты"], ["description", "Описание и фото"]];
     return `<details class="dp-explanation"${draft.text || corrections.has(p.id) ? " open" : ""}>
-      <summary>Пояснить различия DeepSeek</summary>
+      <summary>Пояснить решение</summary>
       <label for="dpExplain">Какие отличия важны для решения?</label>
       <textarea id="dpExplain" rows="3" maxlength="600" placeholder="«к7» и «корп. 7» — один корпус. Учитывайте номер корпуса.">${esc(draft.text)}</textarea>
       <div class="dp-explanation-options">
@@ -140,25 +145,45 @@
   function pairHTML(p, selected) {
     const [ma, mb] = p.same_text_notation ? [esc(p.a.text), esc(p.b.text)] : diffMarks(p.a.text || "", p.b.text || "");
     const R = rows(p.a, p.b, p.area_in_tolerance, p.same_address);
+    const keep = (c) => `<label class="dp-keep" title="Оставить карточку № ${c.id}">
+      <input type="radio" name="dpKeep" value="${c.id}"${selected === c.id ? " checked" : ""}>
+      <span>Оставить № ${c.id}</span><b>${esc(mln(c.price, c.deal))}</b>
+    </label>`;
     return `<section class="dp-pair" data-anchor="${p.a.id}" data-pid="${p.id}">
       <header class="dp-head">
         <span class="mark">${esc(p.kind_label)}</span>
         <span class="dp-count">Пар в очереди: ${n0(data.counts[tab])}</span>
       </header>
-      <div class="chips dp-why">${(p.why || []).map((w) => `<span class="chip">${esc(w)}</span>`).join("")}
-        ${p.shared_photos ? `<span class="chip">Совпали фото: ${n0(p.shared_photos)}</span>` : ""}</div>
-      <div id="dpAiNote" aria-live="polite">${aiHTML(p)}</div>
-      <div class="dp-table"><div class="dp-tr dp-th"><span></span><span>Карточка № ${p.a.id}</span><span>Карточка № ${p.b.id}</span></div>
-        ${R.map((r) => `<div class="dp-tr ${r.cls}"><span>${esc(r.label)}</span><b>${esc(r.va ?? "не указано")}</b><b>${esc(r.vb ?? "не указано")}</b></div>`).join("")}
+      <div class="dp-keeps" role="group" aria-label="Карточка, которая останется после объединения">${keep(p.a)}${keep(p.b)}</div>
+      <div class="dp-workspace" id="dpWorkspace">
+        <div class="dp-view" aria-label="Просмотр пары">
+          <button type="button" class="chip" data-pane="fields">Сравнение</button>
+          <button type="button" class="chip" data-pane="text">Тексты</button>
+          <button type="button" class="chip" data-pane="photos">Фото</button>
+          <button type="button" class="chip dp-mobile-ai" data-pane="ai">DeepSeek</button>
+        </div>
+        <div class="dp-pane" data-panel="fields" tabindex="0" aria-label="Сравнение характеристик">
+          <div class="dp-table"><div class="dp-tr dp-th"><span></span><span>Карточка № ${p.a.id}</span><span>Карточка № ${p.b.id}</span></div>
+            ${R.map((r) => `<div class="dp-tr ${r.cls}"><span>${esc(r.label)}</span><b>${esc(r.va ?? "не указано")}</b><b>${esc(r.vb ?? "не указано")}</b></div>`).join("")}
+          </div>
+          <p class="note dp-legend"><i class="eq"></i> совпало <i class="ne"></i> различается <i class="miss"></i> указано не у обоих
+            ${p.area_in_tolerance ? `<i class="near"></i> разница площади в пределах 2 м²` : ""}</p>
+          <div class="chips dp-why">${(p.why || []).map((w) => `<span class="chip">${esc(w)}</span>`).join("")}
+            ${p.shared_photos ? `<span class="chip">Совпали фото: ${n0(p.shared_photos)}</span>` : ""}</div>
+        </div>
+        <div class="dp-pane dp-sides" data-panel="text" tabindex="0" aria-label="Оригинальные объявления" hidden>${side(p.a, ma)}${side(p.b, mb)}</div>
+        <div class="dp-pane dp-sides" data-panel="photos" tabindex="0" aria-label="Фото объявлений" hidden>${photosHTML(p.a)}${photosHTML(p.b)}</div>
+        <aside class="dp-assistant" aria-label="Подсказка и пояснение">
+          <div class="dp-assist-scroll" tabindex="0" aria-label="Подсказка DeepSeek и пояснения">
+            <div id="dpAiNote" aria-live="polite">${aiHTML(p)}</div>
+            <div id="dpQuestion">${questionHTML(p)}</div>
+            ${explanationHTML(p)}
+          </div>
+          <div id="dpAssess">${assessHTML(p)}</div>
+        </aside>
       </div>
-      <p class="note dp-legend"><i class="eq"></i> совпало <i class="ne"></i> различается <i class="miss"></i> указано не у обоих
-        ${p.area_in_tolerance ? `<i class="near"></i> разница площади в пределах 2 м²` : ""}
-        · в тексте подсвечены слова, которых нет в другой карточке</p>
-      <div class="dp-sides" role="group" aria-label="Карточка, которая останется после объединения">${side(p.a, ma, selected)}${side(p.b, mb, selected)}</div>
-      ${explanationHTML(p)}
       <div class="dp-acts">
-        <p class="dp-merge-note">При объединении сохранятся цена и текст выбранной карточки, а фото обеих версий соберутся в одной галерее.</p>
-        <button type="button" class="pill" data-v="repeat" title="Объединить версии объявления одного агента"><kbd>1</kbd> Один объект</button>
+        <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст выбранной карточки и объединить фото"><kbd>1</kbd> Один объект</button>
         <button type="button" class="pill light dp-diff" data-v="diff"><kbd>2</kbd> Разные объекты</button>
         <button type="button" class="pill light dp-mkt" data-v="market"><kbd>3</kbd> Один объект · разные агенты</button>
         <button type="button" class="pill light dp-skip" data-v="skip"><kbd>→</kbd> Пропустить</button>
@@ -189,54 +214,106 @@
       const reason = p.ai.manual_reason || (p.manual_override ? "Пара возвращена на ручную проверку."
         : !data.training?.ready ? "До набора примеров решение подтверждает администратор."
         : p.learning_slot === 1 ? "Пара выбрана для фоновой проверки." : "Эта пара оставлена для ручной проверки.");
-      const confirming = ["repeat", "diff", "market"].includes(p.ai.verdict);
       return `<div class="dp-ai ${p.ai.verdict}">${ic("sparkle")}<div class="dp-ai-copy">
         <span class="dp-ai-label">DeepSeek предлагает</span><strong>${verdict}</strong>
         ${kept ? `<small class="dp-ai-fresh">Свежая версия № ${kept} · ${esc(day(p.ai.keep_version_ts))}</small>` : ""}
         ${p.ai.why ? `<small>${esc(p.ai.why)}</small>` : ""}${confidence}${evidenceHTML(p.ai)}
         <small class="dp-ai-hold">${esc(reason)}</small>
-        <div class="dp-ai-actions">
-          ${confirming ? `<button type="button" class="chip" data-ai-feedback="accepted">Подтвердить подсказку</button>` : ""}
-          <button type="button" class="chip" data-ai-feedback="rejected">Выбрать другой ответ</button>
-        </div>
         ${corrections.has(p.id) ? "<small>Выберите правильный вариант внизу. Сохраним его как исправление.</small>" : ""}
       </div></div>`;
     }
-    if (!data.ai_enabled) return "";
+    if (!data.ai_enabled) return "<p class=\"note\">DeepSeek не подключён.</p>";
     const error = aiErrors.get(p.id);
-    if (!aiInFlight && !error) {
-      return `<button type="button" class="chip dp-askai" data-ai="${p.id}">${ic("sparkle")} Подсказка DeepSeek</button>`;
-    }
     return `<div class="dp-ai">${ic("sparkle")}<div class="dp-ai-copy"><span>${error ? esc(error) : "DeepSeek сравнивает карточки…"}</span>
       ${error ? `<button type="button" class="chip dp-askai" data-ai="${p.id}">Повторить запрос</button>` : ""}</div></div>`;
   }
 
-  async function requestAI(p, retry = false) {
-    if (!p || !comparing() || !data.ai_enabled || p.ai || aiInFlight || (aiErrors.has(p.id) && !retry)) return;
-    aiInFlight = true;
+  function assessHTML(p) {
+    if (!p.ai) return "";
+    const confirming = ["repeat", "diff", "market"].includes(p.ai.verdict) && !p.ai.question;
+    return `<div class="dp-ai-actions">
+      ${confirming ? '<button type="button" class="pill" data-ai-feedback="accepted">Подтвердить подсказку</button>' : ""}
+      <button type="button" class="pill light" data-ai-feedback="rejected">Выбрать другой ответ</button>
+    </div>`;
+  }
+
+  function answersHTML(answers) {
+    if (!answers?.length) return "";
+    return `<details class="dp-evidence"><summary>Ответы на вопросы</summary><ul>${answers.map((entry) =>
+      `<li><b>${esc(entry.question)}</b><small>${esc(entry.answer)}</small></li>`).join("")}</ul></details>`;
+  }
+
+  function questionHTML(p) {
+    const question = p.ai?.question;
+    if (!question) return answersHTML(p.answers);
+    return `<form id="dpReply" class="dp-question">
+      <span>Вопрос DeepSeek</span>
+      <label for="dpAnswer">${esc(question)}</label>
+      <textarea id="dpAnswer" rows="2" maxlength="600" required placeholder="Уточните этот факт">${esc(answerDrafts.get(p.id))}</textarea>
+      <button type="submit" class="chip">${aiInFlight.has(p.id) ? "Проверяем ответ…" : "Ответить"}</button>
+    </form>${answersHTML(p.answers)}`;
+  }
+
+  function renderAI(p) {
+    $("dpAiNote").innerHTML = aiHTML(p);
+    $("dpQuestion").innerHTML = questionHTML(p);
+    $("dpAssess").innerHTML = assessHTML(p);
+    const aiTab = $("dpWorkspace").querySelector('[data-pane="ai"]');
+    const option = ["repeat", "diff", "market"].indexOf(p.ai?.verdict) + 1;
+    aiTab.textContent = p.ai?.question ? "Вопрос DeepSeek" : option ? `DeepSeek · ${option}` : "DeepSeek";
+    aiTab.classList.toggle("attention", Boolean(p.ai));
+    updateActions();
+  }
+
+  async function requestAI(p, { retry = false, reply = null } = {}) {
+    if (!p || !comparing() || !data.ai_enabled || (!reply && p.ai) || aiInFlight.has(p.id)
+        || (aiErrors.has(p.id) && !retry && !reply)) return;
+    aiInFlight.add(p.id);
     aiErrors.delete(p.id);
     const current = () => comparing() && pairs[0]?.id === p.id;
-    if (current() && $("dpAiNote")) $("dpAiNote").innerHTML = aiHTML(p);
-    let result = await call("/api/admin/dups", { id: p.id, ai: true });
+    if (current() && $("dpAiNote")) renderAI(p);
+    let result = await call("/api/admin/dups", reply
+      ? { id: p.id, question: p.ai.question, answer: reply }
+      : { id: p.id, ai: true });
+    if (result.data.answers?.length) {
+      p.answers = result.data.answers;
+      if (reply) answerDrafts.delete(p.id);
+    }
     for (let i = 0; current() && result.data.pending && i < 10; i++) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       if (!current()) break;
       result = await call("/api/admin/dups", { id: p.id, ai: true });
     }
-    aiInFlight = false;
+    aiInFlight.delete(p.id);
+    if (current() && result.data.price_updated) {
+      corrections.delete(p.id);
+      explanationDrafts.delete(p.id);
+      answerDrafts.delete(p.id);
+      toast(`Цена обновлена. Оставлена карточка № ${result.data.keep_id}.`);
+      if (!busy && !loading) return load();
+      return;
+    }
     if (current() && result.data.stale) {
       toast(result.data.error || "Пара уже изменилась.");
-      return load(true);
+      if (!busy && !loading) return load();
+      return;
     }
+    if (result.data.answers) p.answers = result.data.answers;
     if (result.data.ai) {
       p.ai = result.data.ai;
-      if (current()) pairs[0].ai = p.ai;
+      if (reply) corrections.delete(p.id);
     } else {
-      aiErrors.set(p.id, result.data.error || (result.data.pending ? "DeepSeek ещё проверяет пару." : "DeepSeek пока не ответил."));
+      const error = result.data.error || (result.data.pending ? "DeepSeek ещё проверяет пару." : "DeepSeek пока не ответил.");
+      if (reply && !p.answers?.some((entry) => entry.question === p.ai?.question)) toast(error);
+      else {
+        p.ai = null;
+        aiErrors.set(p.id, error);
+      }
     }
     if (current() && $("dpAiNote")) {
       const choice = pairs[0];
-      $("dpAiNote").innerHTML = aiHTML(choice);
+      Object.assign(choice, { ai: p.ai, answers: p.answers });
+      renderAI(choice);
       const keep = recommendedKeep(choice);
       const panel = $("dpAiNote").closest(".dp-pair");
       if (keep && panel && !panel.querySelector('[name="dpKeep"]:checked')) {
@@ -309,6 +386,7 @@
 
   function render() {
     const training = data.training;
+    $("dpInfo").hidden = tab !== "training";
     $("dpLead").textContent = training?.ready && data.ai_enabled
       ? `DeepSeek проверяет каждую вторую пару и применяет решения с уверенностью от ${Math.round(training.confidence * 100)}%.`
       : "Решения и пояснения сохраняются как примеры для DeepSeek.";
@@ -316,15 +394,18 @@
       <div class="dp-training-counts">${["repeat", "diff", "market"].map((k) =>
         `<span class="chip">${esc(AI_LABELS[k])} <b>${n0(training.counts[k])} / ${n0(training.required)}</b></span>`).join("")}</div>
       <p class="note">${training.ready ? (data.ai_enabled ? "Набор примеров готов." : "Набор примеров готов. DeepSeek не подключён.")
-        : "Авторазбор начнётся после 300 ручных решений по каждому варианту."}</p>
+        : "Для авторазбора спорных пар нужно 300 ручных решений по каждому варианту."}</p>
+      ${data.ai_enabled ? '<p class="note">DeepSeek применяет подтверждённые обновления цены при уверенности от 90%.</p>' : ""}
+      <p class="note">Обновлено цен автоматически <strong>${n0(data.price_auto)}</strong>.</p>
       ${data.price_excluded ? `<p class="note">Исключено из очереди ${n0(data.price_excluded)} пар с разницей цен от 400 000 ₽.</p>` : ""}` : "";
     $("dpTabs").innerHTML = [["open", "В очереди", data.counts.open], ["price", "Только цена", data.counts.price],
       ["auto", "Старые автосклейки", data.counts.auto],
-      ["done", "История решений", data.counts.done]].map(([k, l, n]) =>
-      `<button type="button" class="chip${tab === k ? " on" : ""}" data-tab="${k}">${l} <b>${n0(n)}</b></button>`).join("");
+      ["done", "История решений", data.counts.done], ["training", "Обучение"]].map(([k, l, n]) =>
+      `<button type="button" class="chip${tab === k ? " on" : ""}" data-tab="${k}">${l}${n == null ? "" : ` <b>${n0(n)}</b>`}</button>`).join("");
+    document.body.classList.toggle("dp-comparing", comparing() && pairs.length > 0);
     if (comparing()) {
       renderComparison();
-    } else $("dpBody").innerHTML = listHTML();
+    } else $("dpBody").innerHTML = tab === "training" ? "" : listHTML();
     $("dpStats").innerHTML = statsHTML(data.stats || []);
     const review = data.ai_review;
     $("dpAiStats").textContent = [
@@ -332,6 +413,7 @@
       review?.compared ? `Рекомендации совпали с вашими решениями в ${n0(review.agreed)} из ${n0(review.compared)} пар.` : "",
     ].filter(Boolean).join(" ");
     if (!document.activeElement || document.activeElement.id !== "dpGIn") $("dpGroups").innerHTML = groupsHTML(data.phone_groups || []);
+    fitWorkspace();
   }
 
   function renderComparison() {
@@ -342,24 +424,46 @@
       : tab === "price" && !data.price_scan_ready ? `<p class="dp-empty">Проверка опубликованных объявлений выполняется в фоне.</p>`
       : tab === "price" ? `<p class="dp-empty">${ic("check")} Нет пар, где отличается только цена.</p>`
       : `<p class="dp-empty">${ic("check")} Все пары разобраны.</p>`;
-    if (tab === "price" && data.price_auto) {
+    if (tab === "price" && data.price_auto && !pair) {
       $("dpBody").insertAdjacentHTML("afterbegin", `<p class="note">Автоматически объединено версий <strong>${n0(data.price_auto)}</strong>
         · <button type="button" class="chip" data-tab="done">История решений</button></p>`);
     }
+    showPane();
+    if (pair) renderAI(pair);
     updateActions();
+  }
+
+  function showPane() {
+    const board = $("dpWorkspace");
+    if (!board) return;
+    const view = !stacked.matches && pane === "ai" ? "fields" : pane;
+    for (const button of board.querySelectorAll("[data-pane]")) {
+      button.setAttribute("aria-pressed", String(button.dataset.pane === view));
+    }
+    for (const content of board.querySelectorAll("[data-panel]")) content.hidden = content.dataset.panel !== view;
+    board.querySelector(".dp-assistant").hidden = stacked.matches && view !== "ai";
+    board.classList.toggle("dp-showing-ai", view === "ai");
+  }
+
+  function fitWorkspace() {
+    if (!document.body.classList.contains("dp-comparing")) return;
+    const main = document.querySelector("main.dp");
+    main.style.setProperty("--dp-top", `${Math.max(0, main.getBoundingClientRect().top + window.scrollY)}px`);
   }
 
   function updateActions() {
     for (const button of $("dpBody").querySelectorAll("[data-v], [data-ai-feedback]")) button.disabled = busy || loading;
+    const replyButton = $("dpReply")?.querySelector("button");
+    if (replyButton) replyButton.disabled = busy || loading || aiInFlight.has(pairs[0]?.id);
   }
 
-  async function load(next = false) {
+  async function load() {
     loading = true;
     updateActions();
-    const query = new URLSearchParams({ status: tab });
-    if (comparing()) {
+    const query = new URLSearchParams({ status: tab === "training" ? "open" : tab });
+    if (comparing() || tab === "training") {
       query.set("view", "pair");
-      if (skipped.size) query.set("skip", [...skipped].slice(-150).join(","));
+      if (comparing() && skipped.size) query.set("skip", [...skipped].slice(-150).join(","));
     }
     const r = await call(`/api/admin/dups?${query}`);
     loading = false;
@@ -372,8 +476,9 @@
     $("dpApp").hidden = false;
     data = r.data;
     pairs = data.pairs || [];
+    if (comparing() && pairs.length) window.scrollTo(0, 0);
     render();
-    if (next && comparing() && pairs.length) $("dpBody").querySelector(".dp-pair").scrollIntoView({ block: "start" });
+    if (comparing()) requestAI(pairs[0]);
   }
 
   async function decide(v, feedback = corrections.has(pairs[0]?.id) ? "rejected" : null) {
@@ -381,7 +486,7 @@
     if (!comparing() || !p || busy || loading) return;
     if (v === "skip") {
       skipped.add(p.id);
-      return load(true);
+      return load();
     }
     const body = { id: p.id, verdict: v };
     if (feedback === "rejected" && v === corrections.get(p.id)) {
@@ -409,19 +514,20 @@
     busy = false;
     if (!r.ok || !r.data.ok) {
       toast(r.data.error || (r.data.stale ? "Пара уже изменилась. Загружаем следующую." : "Решение не сохранилось."));
-      if (r.data.stale) return load(true);
+      if (r.data.stale) return load();
       updateActions();
       return;
     }
     corrections.delete(p.id);
     explanationDrafts.delete(p.id);
+    answerDrafts.delete(p.id);
     toast(v === "repeat" ? `Карточка № ${r.data.keep_id} сохранена · перенесено фото: ${n0(r.data.photos_added)}`
       : v === "market" ? "Предложения агентов связаны" : "Решение сохранено");
-    return load(true);
+    return load();
   }
 
   document.addEventListener("click", async (e) => {
-    const t = e.target.closest("[data-tab], [data-v], [data-ai], [data-ai-feedback], [data-split], [data-reopen], [data-gdel], [data-reset]");
+    const t = e.target.closest("[data-tab], [data-v], [data-ai], [data-ai-feedback], [data-pane], [data-split], [data-reopen], [data-gdel], [data-reset]");
     if (!t || busy || loading) return;
     if (t.hasAttribute("data-reset")) { skipped.clear(); return load(); }
     if (t.dataset.gdel) {
@@ -430,19 +536,22 @@
       return saveGroups({ phone_groups: groupsText(G) }, "Группа убрана");
     }
     if (t.dataset.tab) { tab = t.dataset.tab; return load(); }
+    if (t.dataset.pane) { pane = t.dataset.pane; showPane(); return; }
     if (t.dataset.v) return decide(t.dataset.v);
     if (t.dataset.aiFeedback) {
       const p = pairs[0];
       if (!p?.ai?.verdict) return;
       if (t.dataset.aiFeedback === "accepted") return decide(p.ai.verdict, "accepted");
       corrections.set(p.id, p.ai.verdict);
-      $("dpAiNote").innerHTML = aiHTML(p);
+      if (stacked.matches) pane = "ai";
+      showPane();
+      renderAI(p);
       $("dpBody").querySelector(".dp-explanation").open = true;
       $("dpExplain").focus();
       return;
     }
     if (t.dataset.ai) {
-      return requestAI(pairs.find((p) => p.id === Number(t.dataset.ai)), true);
+      return requestAI(pairs.find((p) => p.id === Number(t.dataset.ai)), { retry: true });
     }
     if (t.dataset.split) {
       if (!confirm("Разделить? Копия снова станет отдельной карточкой, пара запомнится как «разные». Избранное и клиенты останутся на основной.")) return;
@@ -459,10 +568,18 @@
     }
   });
   document.addEventListener("input", (e) => {
-    if (!e.target.closest(".dp-explanation") || !pairs[0]) return;
+    if (!pairs[0]) return;
+    if (e.target.id === "dpAnswer") { answerDrafts.set(pairs[0].id, e.target.value); return; }
+    if (!e.target.closest(".dp-explanation")) return;
     explanationDrafts.set(pairs[0].id, { text: $("dpExplain").value, field: $("dpExplainField").value, local: $("dpExplainLocal").checked });
   });
   document.addEventListener("submit", (e) => {
+    if (e.target.id === "dpReply") {
+      e.preventDefault();
+      const reply = $("dpAnswer").value.trim();
+      if (reply) requestAI(pairs[0], { reply });
+      return;
+    }
     if (e.target.id !== "dpGAdd") return;
     e.preventDefault();
     const v = $("dpGIn").value.trim();
@@ -472,6 +589,9 @@
     const G = groupsText(data.phone_groups || []);
     saveGroups({ phone_groups: (G ? G + "\n" : "") + v }, "Группа добавлена");
   });
+  stacked.addEventListener("change", showPane);
+  new ResizeObserver(fitWorkspace).observe(document.querySelector("header.nav"));
+  window.addEventListener("resize", fitWorkspace);
   document.addEventListener("keydown", (e) => {
     const v = KEYS[e.key];
     if (!v || e.repeat || !comparing() || (e.target.closest("input, textarea, select, [contenteditable=true]")

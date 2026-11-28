@@ -218,6 +218,8 @@ def tick(conn) -> dict:
         exact = dupreview.resolve_exact_repeats(conn)
         if exact["merged"]:
             stats["exact_repeats"] = exact
+        if price_updates := dupreview.auto_price_review(conn):
+            stats["dup_ai_price"] = price_updates
         if ai_duplicates := dupreview.auto_review(conn, learned=True):
             stats["dup_ai"] = ai_duplicates
     except Exception:  # noqa: BLE001
