@@ -545,11 +545,12 @@ def _decide(conn: sqlite3.Connection, pid: int, verdict: str, user_id: int, keep
         pair = conn.execute("SELECT * FROM dup_pairs WHERE id=? AND status='repeat' AND drop_id IS NOT NULL", (pid,)).fetchone()
         if pair and (error := _reopen_repeat(conn, pair)):
             return error
-        saved = conn.execute("""UPDATE dup_pairs SET status='open', decided_at=NULL, returned_decision_at=NULL, user_id=?, keep_id=NULL, drop_id=NULL, undo=NULL,
+        saved = conn.execute("""UPDATE dup_pairs SET status='open', decided_at=NULL, returned_decision_at=?, user_id=?, keep_id=NULL, drop_id=NULL, undo=NULL,
                               kind=CASE WHEN kind='auto_price_revision' THEN 'price_revision'
                                         WHEN kind='auto_exact_repeat' THEN 'text' ELSE kind END
                               WHERE id=? AND (status IN ('diff','market','repeat','linked','unconfirmed')
-                                  OR (status='split' AND kind='manual_unlink'))""", (user_id, pid))
+                                  OR (status='split' AND kind='manual_unlink'))""",
+                             (int(time.time()) if user_id else None, user_id, pid))
         if saved.rowcount:
             return {"ok": True, "status": "open"}
     elif verdict in ("repeat", "market", "diff") or (verdict in ("linked", _UNCONFIRMED) and not user_id):

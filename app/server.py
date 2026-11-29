@@ -3338,6 +3338,7 @@ def dups_page(request: Request, body: dict | None = None):
 
 def api_admin_dups(request: Request, body: dict | None = None):
     """Очередь пар; POST {id, verdict: repeat|diff|market|reopen} сохраняет решение.
+    {keep_id} — какую карточку оставить при объединении.
     {id, split} — разделить старую склейку; {id, ai} — проверить пару и применить уверенное решение.
     {id, question, answer} — записать уточнение и обновить подсказку.
     {phone_groups: текст} — номера одного агента (строка — группа), {phone_group_add: [номера]} — добавить группу."""
@@ -3373,13 +3374,17 @@ def api_admin_dups(request: Request, body: dict | None = None):
         if b.get("split"):
             ok = dupreview.split(conn, pid, user["id"])
         else:
+            verdict = str(b.get("verdict") or "")
+            keep_id = b.get("keep_id") if verdict in ("repeat", "same") else None
+            if verdict in ("repeat", "same") and "keep_id" in b and type(keep_id) is not int:
+                return _err("Выберите карточку, которую нужно оставить.")
             note = dup_learning.lesson(b.get("explanation"), b.get("field"), b.get("reuse_explanation"))
             feedback = b.get("ai_feedback")
             if feedback not in (None, "accepted", "rejected"):
                 return _err("Неизвестная оценка подсказки.")
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                res = dupreview.decide(conn, pid, str(b.get("verdict") or ""), user["id"],
+                res = dupreview.decide(conn, pid, verdict, user["id"], keep_id=keep_id,
                                        lesson=note, ai_feedback=feedback, seen_verdict=b.get("seen_verdict"))
             if not res["ok"]:
                 return JSONResponse(res, status_code=409 if res.get("stale") else 400)

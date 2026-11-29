@@ -80,11 +80,12 @@
 
 .dp-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .dp-side { display: flex; flex-direction: column; min-width: 0; border: 1.5px solid var(--line); border-radius: var(--r-lg); padding: 12px; }
-.dp-side-latest { border-color: var(--gold); }
+.dp-side:has(.dp-version input:checked) { border-color: var(--gold); }
 .dp-version { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 38px; padding: 6px 8px; margin-bottom: 10px;
   border-radius: 11px; color: var(--ink-2); background: color-mix(in srgb, var(--ink) 5%, transparent);
-  font-size: 13px; font-weight: 600; }
-.dp-side-latest .dp-version { background: color-mix(in srgb, var(--gold) 16%, transparent); }
+  font-size: 13px; font-weight: 600; cursor: pointer; }
+.dp-version:has(input:checked) { background: color-mix(in srgb, var(--gold) 16%, transparent); }
+.dp-version input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--gold); }
 .dp-version small { flex-basis: 100%; color: var(--gold); }
 .dp-version b { margin-left: auto; color: var(--ink); white-space: nowrap; }
 .dp-ph { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-top: 8px; }

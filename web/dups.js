@@ -104,11 +104,12 @@
   function side(c, marked, latest) {
     const used = [c.favorites && `в избранном у ${c.favorites}`, c.clients && `у клиентов: ${c.clients}`,
       c.picks && `в подборках: ${c.picks}`].filter(Boolean);
-    return `<article class="dp-side${latest ? " dp-side-latest" : ""}" data-id="${c.id}">
-      <div class="dp-version">
-        <span>Карточка № ${c.id}</span><b>${esc(mln(c.price, c.deal))}</b>
-        ${latest ? `<small>Останется при объединении · ${esc(day(c.version_ts))}</small>` : ""}
-      </div>
+    return `<article class="dp-side" data-id="${c.id}">
+      <label class="dp-version">
+        <input type="radio" name="dpKeep" value="${c.id}"${latest ? " checked" : ""}>
+        <span>Оставить № ${c.id}</span><b>${esc(mln(c.price, c.deal))}</b>
+        ${latest ? `<small>Свежая версия · ${esc(day(c.version_ts))}</small>` : ""}
+      </label>
       <a class="dp-title" href="/?open=${c.id}">${esc(c.title || `Объект ${c.id}`)}</a>
       <p class="dp-meta">Впервые ${esc(day(c.first_seen))} · последнее ${esc(day(c.last_seen))}
         · присылали ${n0(c.seen_count)} раз${c.chat ? ` · ${esc(c.chat)}` : ""}</p>
@@ -150,13 +151,14 @@
   function pairHTML(p) {
     const [ma, mb] = p.same_text_notation ? [esc(p.a.text), esc(p.b.text)] : diffMarks(p.a.text || "", p.b.text || "");
     const R = rows(p.a, p.b, p.area_in_tolerance, p.same_address);
+    const latestIsA = p.latest_listing_id === p.a.id;
     return `<section class="dp-pair" data-anchor="${p.a.id}" data-pid="${p.id}">
       <header class="dp-head">
         <span class="mark">${esc(p.kind_label)}</span>
         <span class="dp-count">Пар в очереди: ${n0(data.counts[tab])}</span>
       </header>
       <div class="dp-acts" id="dpActions" role="group" aria-label="Решение по паре">
-        <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст самой свежей версии и объединить фото"><kbd>1</kbd> Один объект</button>
+        <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст выбранной карточки и объединить фото"><kbd>1</kbd> Один объект</button>
         <button type="button" class="pill light dp-diff" data-v="diff"><kbd>2</kbd> Разные объекты</button>
         <button type="button" class="pill light dp-mkt" data-v="market"><kbd>3</kbd> Один объект · разные агенты</button>
         <button type="button" class="pill light dp-skip" data-v="skip"><kbd>→</kbd> Пропустить</button>
@@ -166,7 +168,7 @@
         <div class="dp-content">
           <section aria-labelledby="dpTextTitle">
             <h2 id="dpTextTitle">Тексты объявлений</h2>
-            <div class="dp-sides">${side(p.a, ma, p.latest_listing_id === p.a.id)}${side(p.b, mb, p.latest_listing_id === p.b.id)}</div>
+            <div class="dp-sides" role="group" aria-label="Какую карточку оставить при объединении">${side(p.a, ma, latestIsA)}${side(p.b, mb, !latestIsA)}</div>
           </section>
           <section aria-labelledby="dpPhotosTitle">
             <h2 id="dpPhotosTitle">Фотографии</h2>
@@ -470,7 +472,7 @@
   }
 
   function updateActions() {
-    for (const button of $("dpBody").querySelectorAll("[data-v], [data-ai-feedback]")) button.disabled = busy || loading;
+    for (const control of $("dpBody").querySelectorAll('[data-v], [data-ai-feedback], input[name="dpKeep"]')) control.disabled = busy || loading;
     const replyButton = $("dpReply")?.querySelector("button");
     if (replyButton) replyButton.disabled = busy || loading || aiInFlight.has(pairs[0]?.id);
   }
@@ -507,6 +509,7 @@
       return load();
     }
     const body = { id: p.id, verdict: v, seen_verdict: p.ai?.verdict || "" };
+    if (v === "repeat") body.keep_id = Number($("dpBody").querySelector('input[name="dpKeep"]:checked').value);
     if (feedback === "rejected" && v === corrections.get(p.id)) {
       toast("Выберите другой вариант или подтвердите подсказку.");
       return;
@@ -572,9 +575,14 @@
       return load();
     }
     if (t.dataset.reopen) {
+      const id = Number(t.dataset.reopen);
       busy = true;
-      const r = await call("/api/admin/dups", { id: Number(t.dataset.reopen), verdict: "reopen" });
+      const r = await call("/api/admin/dups", { id, verdict: "reopen" });
       busy = false;
+      if (r.ok && r.data.ok) {
+        skipped.delete(id);
+        tab = "open";
+      }
       toast(r.ok ? "Пара открыта для ручной проверки" : r.data.error || "Статус пары уже изменился");
       return load();
     }
@@ -603,7 +611,8 @@
   });
   document.addEventListener("keydown", (e) => {
     const v = KEYS[e.key];
-    if (!v || e.repeat || !comparing() || e.target.closest("input, textarea, select, [contenteditable=true]")
+    if (!v || e.repeat || !comparing() || e.target.closest('input:not([name="dpKeep"]), textarea, select, [contenteditable=true]')
+        || (e.key === "ArrowRight" && e.target.name === "dpKeep")
         || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
     e.preventDefault();
     decide(v);
