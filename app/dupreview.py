@@ -57,16 +57,18 @@ _REVIEWED = ("same", "diff", "split", _UNCONFIRMED, *offers.LINK_STATUSES)
 AI_AUTO_CONFIDENCE = 0.7
 _PRICE_AI_CONFIDENCE = 0.90
 _OLD_LEARNED_CONFIDENCE_REASON = "Уверенность DeepSeek ниже 90%."
+_PREVIOUS_THRESHOLD_REASON = "Уверенность DeepSeek должна быть выше 84%."
 _BACKGROUND_REVIEW_VERSION = 1
 _CONFIDENT_HINT = f"""json_extract(p.ai,'$.verdict') IN ('repeat','diff','market')
     AND json_type(p.ai,'$.confidence') IN ('integer','real')
-    AND json_extract(p.ai,'$.confidence')>{dup_learning.CONFIDENCE}
-    AND json_extract(p.ai,'$.confidence')<=1 AND COALESCE(json_extract(p.ai,'$.question'),'')=''"""
+    AND json_extract(p.ai,'$.confidence') BETWEEN {dup_learning.CONFIDENCE} AND 1
+    AND COALESCE(json_extract(p.ai,'$.question'),'')=''"""
 _BACKGROUND_PENDING = f"""(COALESCE(p.user_id,0)=0 AND p.returned_decision_at IS NULL AND
     CASE WHEN p.learning_slot IS NOT 2 OR NOT json_valid(p.ai) THEN 1
          WHEN json_extract(p.ai,'$.applied') IS NULL THEN 1
-         WHEN json_extract(p.ai,'$.background_review_version') IS NOT {_BACKGROUND_REVIEW_VERSION}
-              AND {_CONFIDENT_HINT} THEN 1
+         WHEN {_CONFIDENT_HINT} AND (
+              json_extract(p.ai,'$.background_review_version') IS NOT {_BACKGROUND_REVIEW_VERSION}
+              OR json_extract(p.ai,'$.manual_reason')='{_PREVIOUS_THRESHOLD_REASON}') THEN 1
          ELSE 0 END)"""
 _AI_REVIEW_VERSION = 4
 _AI_EVIDENCE_VERSION = 2
@@ -1195,11 +1197,11 @@ def _pair_details(p, a, b, revision, answers):
         current = (ai.get("signature") == _ai_signature([a, b]) and ai.get("learning_revision", 0) == revision
                    and ai.get("answer_revision", 0) == last_answer)
         ai = _with_recommended_keep(ai, [a, b]) if current else {}
-        if ai.get("manual_reason") == _OLD_LEARNED_CONFIDENCE_REASON:
+        if ai.get("manual_reason") in (_OLD_LEARNED_CONFIDENCE_REASON, _PREVIOUS_THRESHOLD_REASON):
             ai.pop("manual_reason")
             certainty = ai.get("confidence")
-            if type(certainty) in (int, float) and certainty <= dup_learning.CONFIDENCE:
-                ai["manual_reason"] = f"Уверенность DeepSeek должна быть выше {dup_learning.CONFIDENCE:.0%}."
+            if type(certainty) in (int, float) and certainty < dup_learning.CONFIDENCE:
+                ai["manual_reason"] = f"Уверенность DeepSeek ниже {dup_learning.CONFIDENCE:.0%}."
             elif p["learning_slot"] == 2 and not p["user_id"] and p["returned_decision_at"] is None:
                 ai["manual_reason"] = "Ожидает повторного авторазбора по новому порогу."
     if isinstance(ai.get("why"), str):
@@ -1799,7 +1801,7 @@ def ask_ai(conn: sqlite3.Connection, pid: int, *, wait_for_db: bool = False,
                and _current_review(previous, signature, checked_since, refresh=refresh))
     certainty = previous.get("confidence")
     confident = (background and previous.get("verdict") in dup_learning.LABELS and not previous.get("question")
-                 and type(certainty) in (int, float) and dup_learning.CONFIDENCE < certainty <= 1)
+                 and type(certainty) in (int, float) and dup_learning.CONFIDENCE <= certainty <= 1)
     # Новые примеры меняют следующий запрос. Сохранённая оценка относится к тем же карточкам и ответам.
     if current and (confident or previous.get("learning_revision", 0) == revision):
         revisit = (previous.get("verdict") == "unsure" and previous.get("object") is None and conn.execute(
@@ -2247,9 +2249,8 @@ def _review_reason(conn, cards, ai, *, load_groups=None, confidence=AI_AUTO_CONF
     certainty = ai.get("confidence")
     if type(certainty) not in (float, int) or not 0 <= certainty <= 1:
         return "DeepSeek не указал уверенность."
-    if certainty < confidence or (learned and certainty == confidence):
-        return (f"Уверенность DeepSeek должна быть выше {confidence:.0%}." if learned
-                else f"Уверенность DeepSeek ниже {confidence:.0%}.")
+    if certainty < confidence:
+        return f"Уверенность DeepSeek ниже {confidence:.0%}."
     return _review_guard(conn, cards, ai, load_groups=load_groups, learned=learned)
 
 

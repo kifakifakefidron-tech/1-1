@@ -98,7 +98,7 @@ def test_worker_waits_for_all_labels_then_checks_the_entire_queue(conn, monkeypa
 
     def model(system, payload, max_tokens):
         calls.append(json.loads(payload))
-        return {"object": "same", "agent": "same", "confidence": 0.8401 if len(calls) in (1, 3) else 0.84}
+        return {"object": "same", "agent": "same", "confidence": 0.80 if len(calls) in (1, 3) else 0.7999}
 
     monkeypatch.setattr(llm, "ask_json", model)
     assert dupreview.auto_review(conn, learned=True) == {}
@@ -108,7 +108,7 @@ def test_worker_waits_for_all_labels_then_checks_the_entire_queue(conn, monkeypa
     assert dupreview.auto_review(conn, learned=True) == {} and not calls
     conn.execute("INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id) VALUES (99002,99003,'agent','diff',1,7)")
     assert dup_learning.progress(conn)["ready"]
-    assert dupreview.ask_ai(conn, pending[2])["ai"]["confidence"] == 0.8401
+    assert dupreview.ask_ai(conn, pending[2])["ai"]["confidence"] == 0.80
     assert dupreview.auto_review(conn, limit=1, learned=True)["applied"] == 1
     assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (pending[2],)).fetchone()[0] == "repeat"
     assert len(calls) == 1
@@ -118,7 +118,7 @@ def test_worker_waits_for_all_labels_then_checks_the_entire_queue(conn, monkeypa
     assert dupreview.auto_review(conn, learned=True) == {}
     rows = conn.execute("""SELECT status,learning_slot,ai FROM dup_pairs WHERE id IN (?,?,?,?,?) ORDER BY id""", pending).fetchall()
     assert [tuple(r)[:2] for r in rows] == [("open", 2), ("repeat", 2), ("repeat", 2), ("open", 2), ("open", None)]
-    assert all("выше 84%" in json.loads(rows[i]["ai"])["manual_reason"] for i in (0, 3))
+    assert all("ниже 80%" in json.loads(rows[i]["ai"])["manual_reason"] for i in (0, 3))
     assert any(p["id"] == pending[4] and p["manual_override"] for p in dupreview.pairs(conn)["pairs"])
 
 
@@ -148,17 +148,29 @@ def test_rechecks_pairs_held_at_old_threshold_and_keeps_price_cutoff(conn, monke
     monkeypatch.setattr(dup_learning, "REQUIRED", 1)
     conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
         VALUES (?,?,'agent',?,1,7)""", ((100 + i, 200 + i, label) for i, label in enumerate(dup_learning.LABELS)))
+    scores = iter((0.89, 0.80, 0.7999, 0.89))
     monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
-        "object": "same", "agent": "same", "confidence": 0.89,
+        "object": "same", "agent": "same", "confidence": next(scores),
     })
-    held = pair(conn, card(conn, "Домбайская", "59"), card(conn, "Домбайская", "59"))
-    ai = dupreview.ask_ai(conn, held)["ai"]
-    ai.update(manual_reason="Уверенность DeepSeek ниже 90%.", applied=False)
-    conn.execute("UPDATE dup_pairs SET learning_slot=2,ai=? WHERE id=?", (json.dumps(ai), held))
+    held = []
+    for street, reason, version in (
+        ("Домбайская", "Уверенность DeepSeek ниже 90%.", None),
+        ("Маяковского", "Уверенность DeepSeek должна быть выше 84%.", 1),
+        ("Дальняя", "Уверенность DeepSeek должна быть выше 84%.", 1),
+    ):
+        pid = pair(conn, card(conn, street, "59"), card(conn, street, "59"))
+        held.append(pid)
+        ai = dupreview.ask_ai(conn, pid)["ai"]
+        ai.update(manual_reason=reason, applied=False, background_review_version=version)
+        conn.execute("UPDATE dup_pairs SET learning_slot=2,ai=? WHERE id=?", (json.dumps(ai), pid))
     queued = dupreview.pairs(conn)
-    assert not queued["pairs"] and queued["ai_waiting"] == 1
-    assert dupreview.auto_review(conn, limit=1, learned=True)["applied"] == 1
-    assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (held,)).fetchone()[0] == "repeat"
+    assert queued["ai_waiting"] == 2
+    assert [item["id"] for item in queued["pairs"]] == [held[2]]
+    assert queued["pairs"][0]["ai"]["manual_reason"] == "Уверенность DeepSeek ниже 80%."
+    assert dupreview.auto_review(conn, learned=True)["applied"] == 2
+    assert [item["status"] for item in conn.execute("SELECT status FROM dup_pairs WHERE id IN (?,?,?) ORDER BY id", held)] == [
+        "repeat", "repeat", "open",
+    ]
 
     price = pair(conn, aviator(conn, 5_000_000, 10), aviator(conn, 4_700_000, 20))
     conn.execute("UPDATE dup_pairs SET learning_slot=1 WHERE id=?", (price,))
@@ -173,7 +185,7 @@ def test_worker_applies_new_saved_hint_to_a_previously_held_pair(conn, monkeypat
     monkeypatch.setattr(dup_learning, "REQUIRED", 1)
     conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
         VALUES (?,?,'agent',?,1,7)""", ((100 + i, 200 + i, label) for i, label in enumerate(dup_learning.LABELS)))
-    scores = iter((0.84, 0.85))
+    scores = iter((0.7999, 0.80))
     monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
         "object": "same", "agent": "same", "confidence": next(scores),
     })
@@ -185,7 +197,7 @@ def test_worker_applies_new_saved_hint_to_a_previously_held_pair(conn, monkeypat
 
     conn.execute("UPDATE listings SET fragment=fragment || ? WHERE id IN (?,?)",
                  ("\nЗакрытый двор.", a, b))
-    assert dupreview.ask_ai(conn, pid)["ai"]["confidence"] == 0.85
+    assert dupreview.ask_ai(conn, pid)["ai"]["confidence"] == 0.80
     assert conn.execute("SELECT learning_slot FROM dup_pairs WHERE id=?", (pid,)).fetchone()[0] == 2
     assert dupreview.auto_review(conn, learned=True)["applied"] == 1
     assert dupreview.auto_review(conn, learned=True) == {}
@@ -203,7 +215,7 @@ def test_confident_cached_pair_skips_manual_queue_even_during_api_pause(conn, mo
     low = pair(conn, card(conn, "Домбайская", "59"), card(conn, "Домбайская", "59"))
     human = pair(conn, card(conn, "Артюшкова", "59"), card(conn, "Артюшкова", "59"), returned=1)
 
-    scores = iter((0.86, 0.84))
+    scores = iter((0.80, 0.7999))
     calls = []
 
     def model(*args, **kwargs):
@@ -212,7 +224,7 @@ def test_confident_cached_pair_skips_manual_queue_even_during_api_pause(conn, mo
         return {"object": "different", "confidence": score}
 
     monkeypatch.setattr(llm, "ask_json", model)
-    assert dupreview.ask_ai(conn, high)["ai"]["confidence"] == 0.86
+    assert dupreview.ask_ai(conn, high)["ai"]["confidence"] == 0.80
     dupreview.record_review_action(conn, 1, "manual", "repeat", {}, user_id=7)
     db.set_state(conn, dupreview._AI_RETRY_AT, str(time.time() + 300))
 
@@ -220,7 +232,7 @@ def test_confident_cached_pair_skips_manual_queue_even_during_api_pause(conn, mo
     assert [item["id"] for item in before["pairs"]] == [human]
     assert before["ai_waiting"] == 2 and before["counts"]["open"] == 1
     assert dupreview.auto_review(conn, learned=True)["applied"] == 1
-    assert calls == [0.86]
+    assert calls == [0.80]
     assert dupreview.pairs(conn, "done")["pairs"][0]["id"] == high
     assert dupreview.pairs(conn)["ai_waiting"] == 1
 

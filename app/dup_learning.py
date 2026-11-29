@@ -8,7 +8,7 @@ from .rules import mask_phones
 
 LABELS = ("repeat", "diff", "market")
 REQUIRED = 300
-CONFIDENCE = 0.84
+CONFIDENCE = 0.80
 LESSON_LIMIT = 600
 FIELDS = {
     "address": ("населённый пункт", "ЖК", "улица", "дом и корпус", "номер квартиры"),

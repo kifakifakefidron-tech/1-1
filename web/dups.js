@@ -383,9 +383,9 @@
     const active = training.ready && data.ai_enabled;
     const state = !data.ai_enabled ? "DeepSeek не подключён" : active ? "Авторазбор включён" : "Сбор примеров";
     const rule = active
-      ? `Авторазбор проверяет всю очередь спорных пар и применяет решения при уверенности выше ${percent(training.confidence)}.`
+      ? `Авторазбор проверяет всю очередь спорных пар и применяет решения при уверенности от ${percent(training.confidence)}.`
       : training.ready ? "Набор примеров готов."
-        : `Авторазбор запустится после ${n0(training.required)} ручных решений по каждому варианту. Порог уверенности выше ${percent(training.confidence)}.`;
+        : `Авторазбор запустится после ${n0(training.required)} ручных решений по каждому варианту. Порог уверенности от ${percent(training.confidence)}.`;
     return `<header class="dp-training-head">
       <h2 id="dpTrainingTitle">Обучение DeepSeek</h2>
       <span class="chip${active ? " on" : ""}">${state}</span>
