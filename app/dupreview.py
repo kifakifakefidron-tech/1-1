@@ -63,7 +63,8 @@ _CONFIDENT_HINT = f"""json_extract(p.ai,'$.verdict') IN ('repeat','diff','market
     AND json_type(p.ai,'$.confidence') IN ('integer','real')
     AND json_extract(p.ai,'$.confidence') BETWEEN {dup_learning.CONFIDENCE} AND 1
     AND COALESCE(json_extract(p.ai,'$.question'),'')=''"""
-_BACKGROUND_PENDING = f"""(COALESCE(p.user_id,0)=0 AND p.returned_decision_at IS NULL AND
+# Дата возврата влияет на порядок в очереди. При ручном открытии сохраняется user_id.
+_BACKGROUND_PENDING = f"""(COALESCE(p.user_id,0)=0 AND
     CASE WHEN p.learning_slot IS NOT 2 OR NOT json_valid(p.ai) THEN 1
          WHEN json_extract(p.ai,'$.applied') IS NULL THEN 1
          WHEN {_CONFIDENT_HINT} AND (
@@ -1202,7 +1203,7 @@ def _pair_details(p, a, b, revision, answers):
             certainty = ai.get("confidence")
             if type(certainty) in (int, float) and certainty < dup_learning.CONFIDENCE:
                 ai["manual_reason"] = f"Уверенность DeepSeek ниже {dup_learning.CONFIDENCE:.0%}."
-            elif p["learning_slot"] == 2 and not p["user_id"] and p["returned_decision_at"] is None:
+            elif p["learning_slot"] == 2 and not p["user_id"]:
                 ai["manual_reason"] = "Ожидает повторного авторазбора по новому порогу."
     if isinstance(ai.get("why"), str):
         ai["why"] = partner_text(ai["why"])
@@ -1214,7 +1215,7 @@ def _pair_details(p, a, b, revision, answers):
             "why": json.loads(p["why"] or "[]"), "status": p["status"], "score": p["score"],
             "ai": ai if ai.get("verdict") in _AI_VERDICTS else None, "decided_at": p["decided_at"],
             "ai_applied": bool(ai.get("applied") and p["status"] == ai.get("verdict") and not p["user_id"]),
-            "manual_override": p["status"] == "open" and (bool(p["user_id"]) or p["returned_decision_at"] is not None),
+            "manual_override": p["status"] == "open" and bool(p["user_id"]),
             "learning_slot": p["learning_slot"], "answers": answers,
             "same_address": bool(all(address_a[:2]) and address_a == address_b and not address_a[2]),
             "same_text_notation": bool(text_a and text_a == text_b),
@@ -2321,7 +2322,7 @@ def _apply_price_suggestion(conn, pid, result, *, refresh=False):
         pair = conn.execute("SELECT * FROM dup_pairs WHERE id=?", (pid,)).fetchone()
         if not pair or pair["status"] not in _review_statuses(refresh):
             return {"ok": True, "stale": True}
-        if pair["user_id"] or pair["returned_decision_at"] is not None:
+        if pair["user_id"]:
             return result
         rows = [conn.execute("SELECT * FROM listings WHERE id=?", (pair[key],)).fetchone() for key in ("a", "b")]
         if not all(row and row["is_active"] for row in rows) or offers.review_price_gap(*rows):
@@ -2428,7 +2429,7 @@ def review_ai(conn: sqlite3.Connection, pid: int, *, wait_for_db: bool = False,
             return {"ok": True, "stale": True}
         if pair["user_id"]:
             return result  # администратор явно вернул пару в ручную очередь
-        if learned and ((not interactive and pair["learning_slot"] != 1) or pair["returned_decision_at"] is not None
+        if learned and ((not interactive and pair["learning_slot"] != 1)
                         or not dup_learning.progress(conn)["ready"]):
             return result
         ai = _read_ai(pair["ai"])
@@ -2649,7 +2650,7 @@ def auto_price_review(conn, limit: int = 8, budget_s: float = 8.0) -> dict:
     pending = conn.execute(f"""SELECT p.id,p.status FROM dup_pairs p JOIN listings a ON a.id=p.a
         JOIN listings b ON b.id=p.b WHERE p.status IN ('open','unconfirmed') AND a.is_active=1 AND b.is_active=1
         AND a.source='chat' AND b.source='chat' AND {_DIFFERENT_PRICES} AND {_PRICE_OK}
-        AND COALESCE(p.user_id,0)=0 AND p.returned_decision_at IS NULL
+        AND COALESCE(p.user_id,0)=0
         AND p.id NOT IN (SELECT value FROM json_each(?))
         AND CASE WHEN NOT json_valid(p.ai) THEN 1
                  WHEN json_extract(p.ai,'$.pending') THEN COALESCE(json_extract(p.ai,'$.ts'),0)<=?

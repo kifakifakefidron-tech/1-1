@@ -15,9 +15,9 @@ def card(conn, street, house, *, price=4_500_000, unit="м²", text_house=None):
             'Квартира',?,'["+79000000001"]',10,20)""", (street, house, price, text)).lastrowid
 
 
-def pair(conn, a, b, *, returned=None):
-    return conn.execute("""INSERT INTO dup_pairs(a,b,kind,score,created_at,returned_decision_at)
-                           VALUES (?,?,'agent',1,1,?)""", (a, b, returned)).lastrowid
+def pair(conn, a, b, *, returned=None, user_id=None):
+    return conn.execute("""INSERT INTO dup_pairs(a,b,kind,score,created_at,returned_decision_at,user_id)
+                           VALUES (?,?,'agent',1,1,?,?)""", (a, b, returned, user_id)).lastrowid
 
 
 def test_notation_matches_across_streets_but_keeps_corpus_number(conn):
@@ -91,7 +91,8 @@ def test_worker_waits_for_all_labels_then_checks_the_entire_queue(conn, monkeypa
         conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
                            VALUES (?,?,'agent',?,1,7)""", ((k * 10000, j + k * 10000 + 1, label) for j in range(n)))
     streets = ("Артюшкова", "Домбайская", "Маяковского", "Зиповская", "Дальняя")
-    pending = [pair(conn, card(conn, street, "59"), card(conn, street, "59"), returned=1 if i == 4 else None)
+    pending = [pair(conn, card(conn, street, "59"), card(conn, street, "59"),
+                    returned=1 if i == 4 else None, user_id=7 if i == 4 else None)
                for i, street in enumerate(streets)]
     conn.executemany("UPDATE dup_pairs SET learning_slot=0 WHERE id=?", ((pending[0],), (pending[2],)))
     calls = []
@@ -120,6 +121,52 @@ def test_worker_waits_for_all_labels_then_checks_the_entire_queue(conn, monkeypa
     assert [tuple(r)[:2] for r in rows] == [("open", 2), ("repeat", 2), ("repeat", 2), ("open", 2), ("open", None)]
     assert all("ниже 80%" in json.loads(rows[i]["ai"])["manual_reason"] for i in (0, 3))
     assert any(p["id"] == pending[4] and p["manual_override"] for p in dupreview.pairs(conn)["pairs"])
+
+
+def test_bulk_restored_pairs_return_to_background_review(conn, monkeypatch):
+    from tools import restore_dup_reviews
+
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(dup_learning, "REQUIRED", 1)
+    conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
+        VALUES (?,?,'agent',?,1,7)""", ((100 + i, 200 + i, label) for i, label in enumerate(dup_learning.LABELS)))
+
+    def returned(street):
+        left, right = (card(conn, street, "59") for _ in range(2))
+        conn.execute("UPDATE listings SET phones=? WHERE id=?", ('["+79000000002"]', right))
+        pid = pair(conn, left, right)
+        assert dupreview.decide(conn, pid, "diff")["ok"]
+        conn.execute("UPDATE dup_pairs SET learning_slot=2,ai=?,decided_at=? WHERE id=?",
+                     (json.dumps({"verdict": "diff", "applied": True}), int(time.time()) - 60, pid))
+        return pid, left, right
+
+    high, left, right = returned("Ростовское шоссе")
+    low, _, _ = returned("Домбайская")
+    assert restore_dup_reviews.restore(conn, 72)["returned"] == {"diff": 2}
+    manual = pair(conn, card(conn, "Зиповская", "59"), card(conn, "Зиповская", "59"))
+    assert dupreview.decide(conn, manual, "diff", user_id=7)["ok"]
+    assert dupreview.decide(conn, manual, "reopen", user_id=7)["ok"]
+    calls = []
+    scores = iter((0.90, 0.79))
+
+    def model(*args, **kwargs):
+        confidence = next(scores)
+        calls.append(confidence)
+        return {"object": "same", "agent": "different", "confidence": confidence}
+
+    monkeypatch.setattr(llm, "ask_json", model)
+    assert dupreview.ask_ai(conn, high)["ai"]["verdict"] == "market"
+    queued = dupreview.pairs(conn)
+    assert queued["ai_waiting"] == 2 and [item["id"] for item in queued["pairs"]] == [manual]
+    stats = dupreview.auto_review(conn, learned=True)
+    assert stats["applied"] == stats["manual"] == 1 and calls == [0.90, 0.79]
+    assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (high,)).fetchone()[0] == "market"
+    assert conn.execute("SELECT SUM(is_active) FROM listings WHERE id IN (?,?)", (left, right)).fetchone()[0] == 2
+    queue = dupreview.pairs(conn)
+    assert [item["id"] for item in queue["pairs"]] == [manual, low]
+    assert [item["manual_override"] for item in queue["pairs"]] == [True, False]
+    assert queue["pairs"][1]["ai"]["manual_reason"] == "Уверенность DeepSeek ниже 80%."
+    assert dupreview.auto_review(conn, learned=True) == {}
 
 
 def test_agreement_counts_the_saved_hint_for_each_reviewer(conn, monkeypatch):
@@ -172,7 +219,7 @@ def test_rechecks_pairs_held_at_old_threshold_and_keeps_price_cutoff(conn, monke
         "repeat", "repeat", "open",
     ]
 
-    price = pair(conn, aviator(conn, 5_000_000, 10), aviator(conn, 4_700_000, 20))
+    price = pair(conn, aviator(conn, 5_000_000, 10), aviator(conn, 4_700_000, 20), returned=1)
     conn.execute("UPDATE dup_pairs SET learning_slot=1 WHERE id=?", (price,))
     result = dupreview.review_ai(conn, price, learned=True)
     assert result["status"] == "open" and not result["applied"]
@@ -213,7 +260,7 @@ def test_confident_cached_pair_skips_manual_queue_even_during_api_pause(conn, mo
                  ("Маяковского, 59. Двушка. Переделана кухня, балкон без остекления. Выход на север.", high_b))
     high = pair(conn, high_a, high_b)
     low = pair(conn, card(conn, "Домбайская", "59"), card(conn, "Домбайская", "59"))
-    human = pair(conn, card(conn, "Артюшкова", "59"), card(conn, "Артюшкова", "59"), returned=1)
+    human = pair(conn, card(conn, "Артюшкова", "59"), card(conn, "Артюшкова", "59"), returned=1, user_id=7)
 
     scores = iter((0.80, 0.7999))
     calls = []
@@ -307,7 +354,7 @@ def test_auto_price_revision_holds_low_confidence_and_changes_to_property(conn, 
         conn.execute("UPDATE listings SET is_active=0 WHERE id IN (?,?)", (a, b))
     a = aviator(conn, 5_000_000, 10)
     pair(conn, a, aviator(conn, 4_600_000, 20))
-    pair(conn, a, aviator(conn, 4_700_000, 20), returned=1)
+    pair(conn, a, aviator(conn, 4_700_000, 20), returned=1, user_id=7)
     assert dupreview.auto_price_review(conn) == {}
 
 
