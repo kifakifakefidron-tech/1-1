@@ -443,7 +443,7 @@ def _build_groups(conn: sqlite3.Connection):
     manual_links = {(a, b) for a, b, status, user_id, *_ in stored if status == "market" and (user_id or 0) > 0}
     verified_links = manual_links | {
         (a, b) for a, b, status, _, applied, kind, confidence in stored
-        if status == "market" and (kind == VERIFIED_KIND or (applied and CONFIDENCE <= (confidence or 0) <= 1))
+        if status in ("market", "linked") and (kind == VERIFIED_KIND or (applied and CONFIDENCE <= (confidence or 0) <= 1))
     }
     aliases = dict(conn.execute("SELECT id, merged_into FROM listings WHERE hidden_reason=? AND merged_into IS NOT NULL",
                                 (MERGED_REPEAT,)))
@@ -539,7 +539,8 @@ def _build_groups(conn: sqlite3.Connection):
     for a, b in approved + sorted(pairs.difference(approved)):
         left, right = linked.get(a, (a,)), linked.get(b, (b,))
         status = decisions.get((a, b))
-        confirmed = status != "linked" and (status in ("repeat", "market") or left in manual_groups or right in manual_groups)
+        confirmed = (a, b) in verified_links or (
+            status != "linked" and (status in ("repeat", "market") or left in manual_groups or right in manual_groups))
         if left != right and all(consistent(i, j, confirmed) for i in left for j in right):
             group = tuple(sorted(left + right))
             linked.update(dict.fromkeys(group, group))

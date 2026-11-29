@@ -535,7 +535,7 @@ def test_market_accepts_detailed_description_and_keeps_each_offer(conn, monkeypa
                  (second, json.dumps(["https://example.test/second.jpg"]), fresh))
     pid = pair(conn, old, fresh, kind="offer_review")
     monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
-        "object": "same", "agent": "different", "confidence": 0.70})
+        "object": "same", "agent": "different", "confidence": 0.75})
     details = "SELECT id, is_active, price, phones, photos, fragment FROM listings ORDER BY id"
     before = conn.execute(details).fetchall()
     outcome = dupreview.review_ai(conn, pid)
@@ -950,7 +950,7 @@ def test_read_only_audit_estimates_backlog_without_writing(conn, monkeypatch):
     def answer(system, payload, max_tokens):
         evidence = json.loads(payload)
         if evidence["объявления"][0]["house"] == "61":
-            return {"object": "same", "agent": "unknown", "confidence": 0.72, "why": "Нужно проверить агентство."}
+            return {"object": "same", "agent": "unknown", "confidence": 0.75, "why": "Нужно проверить агентство."}
         shared = evidence["совпали номера прямо в текстах"]
         return {"object": "same", "agent": "same" if shared else "different", "confidence": 0.99}
 
@@ -1597,6 +1597,7 @@ def test_model_suggestion_is_cached_and_compared_with_the_admin_verdict(conn, mo
     conn.execute("UPDATE listings SET fragment=? WHERE id=?",
                  ("ЖК Губернский. Двухкомнатная, 54 кв. м. Тел. +7 900 000-00-01", a))
     pid = pair(conn, a, b)
+    conn.execute("UPDATE dup_pairs SET user_id=7 WHERE id=?", (pid,))
     prompts = []
 
     def model(system, content, max_tokens):
@@ -1640,6 +1641,7 @@ def test_repeat_suggestion_keeps_newest_version_even_if_the_old_message_was_forw
     fresh = _price_version(conn, 20, 6800000)
     conn.execute("UPDATE listings SET area=52 WHERE id=?", (fresh,))
     pid = pair(conn, old, fresh)
+    conn.execute("UPDATE dup_pairs SET user_id=7 WHERE id=?", (pid,))
     calls = []
 
     def model(system, content, max_tokens):
@@ -1744,8 +1746,8 @@ def test_auto_review_finishes_every_pair_and_keeps_weak_matches_separate(conn, m
     market_left, market_right, market = example(15, different_agents=True)
     conn.execute("UPDATE listings SET fragment='Квартира №15' WHERE id IN (?,?)", (market_left, market_right))
     _, _, diff = example(16)
-    answers = {"59": ("repeat", 0.98), "12": ("diff", 0.699), "13": ("unsure", 0.99),
-               "14": ("repeat", 0.94), "15": ("market", 0.70), "16": ("diff", 0.70)}
+    answers = {"59": ("repeat", 0.98), "12": ("diff", 0.7499), "13": ("unsure", 0.99),
+               "14": ("repeat", 0.94), "15": ("market", 0.75), "16": ("diff", 0.75)}
     calls = []
 
     def model(system, content, max_tokens):
@@ -1925,7 +1927,9 @@ def test_auto_review_ignores_confident_response_for_changed_listing(conn, monkey
 
     monkeypatch.setattr(llm, "ask_json", model)
     assert dupreview.review_ai(conn, pid)["stale"]
-    assert dupreview.pairs(conn)["pairs"][0]["ai"] is None
+    queued = dupreview.pairs(conn)
+    assert queued["ai_waiting"] == 1 and queued["pairs"] == []
+    assert conn.execute("SELECT status,ai FROM dup_pairs WHERE id=?", (pid,)).fetchone()[:] == ("open", None)
     assert conn.execute("SELECT SUM(is_active) FROM listings").fetchone()[0] == 2
 
 
@@ -1985,7 +1989,7 @@ def test_backlog_only_reviews_the_initial_queue_and_reuses_previous_results(conn
         if house == "20":
             new_pairs.append(candidate("50", 5))
             conn.commit()
-        return {"verdict": "diff", "confidence": {"10": 0.699, "20": 0.70, "30": 0.79}[house]}
+        return {"verdict": "diff", "confidence": {"10": 0.7499, "20": 0.75, "30": 0.79}[house]}
 
     monkeypatch.setattr(llm, "ask_json", model)
     assert dupreview.ask_ai(conn, cached)["ai"]["confidence"] == 0.79
@@ -2164,7 +2168,7 @@ def test_background_retries_applying_a_saved_decision_when_sqlite_is_busy(tmp_pa
 
         def model(system, content, max_tokens):
             calls.append(content)
-            return {"verdict": "diff", "confidence": 0.70}
+            return {"verdict": "diff", "confidence": 0.75}
 
         monkeypatch.setattr(llm, "ask_json", model)
         assert dupreview.ask_ai(conn, pid)["ok"]

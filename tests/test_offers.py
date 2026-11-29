@@ -137,7 +137,7 @@ def test_shared_floorplan_does_not_count_as_two_interior_frames(monkeypatch, tmp
     assert not offer_photos.frames(["/photos/1/0000000000000001.jpg"])
 
 
-def test_deepseek_at_80_percent_adds_offer_with_partial_address_to_group(conn, monkeypatch):
+def test_deepseek_at_75_percent_adds_ambiguous_offer_with_partial_address_to_group(conn, monkeypatch):
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
     monkeypatch.setattr(dup_learning, "REQUIRED", 1)
     conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
@@ -147,12 +147,12 @@ def test_deepseek_at_80_percent_adds_offer_with_partial_address_to_group(conn, m
     c = listing(conn, "79000000003", house="55", floor=None, media=(), price=6900000)
     conn.execute("UPDATE listings SET area=52,floors=NULL WHERE id=?", (c,))
     assert set(offers.groups(conn)) == {a, b}  # группа уже найдена прежней проверкой по фото
-    pid = conn.execute("INSERT INTO dup_pairs(a,b,kind,why,created_at) VALUES (?,?,'offer_review',?,1)",
+    pid = conn.execute("INSERT INTO dup_pairs(a,b,kind,why,created_at) VALUES (?,?,'offer_ambiguous',?,1)",
                        (b, c, '["Совпал кадр интерьера"]')).lastrowid
 
     def model(system, payload, max_tokens):
         assert json.loads(payload)["признаки из каталога"] == ["Совпал кадр интерьера"]
-        return {"object": "same", "agent": "different", "confidence": .80, "change": "price_only"}
+        return {"object": "same", "agent": "different", "confidence": .75, "change": "price_only"}
 
     monkeypatch.setattr(llm, "ask_json", model)
     assert dupreview.auto_review(conn, learned=True, offer_queue=False) == {}

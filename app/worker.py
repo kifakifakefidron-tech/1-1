@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import json
+import threading
 import time
 
 from . import agent, applet, config, db, feed, geocode, hooks, ingest, llm, mailer, notify, phonegroups, region, wappi
@@ -230,23 +231,12 @@ def tick(conn) -> dict:
         conn.rollback()
         log.exception("авторазбор точных повторов не прошёл")
     try:
-        if ai_duplicates := dupreview.auto_review(conn, learned=True, offer_queue=False):
-            stats["dup_ai"] = ai_duplicates
+        old_price_reviews = dupreview.auto_price_review(conn, include_open=False)
+        if old_price_reviews:
+            stats["price_ai"] = old_price_reviews
     except Exception:  # noqa: BLE001
         conn.rollback()
-        log.exception("авторазбор повторов не прошёл")
-    try:
-        if ai_offers := dupreview.auto_review(conn, limit=8, budget_s=8, learned=True, offer_queue=True):
-            stats["offer_ai"] = ai_offers
-    except Exception:  # noqa: BLE001
-        conn.rollback()
-        log.exception("авторазбор предложений разных агентов не прошёл")
-    try:
-        if price_updates := dupreview.auto_price_review(conn):
-            stats["dup_ai_price"] = price_updates
-    except Exception:  # noqa: BLE001
-        conn.rollback()
-        log.exception("авторазбор цен не прошёл")
+        log.exception("перепроверка старых решений по цене не прошла")
     lap("повторы")
     from . import cxnorm
     cx = cxnorm.maybe_run(conn)   # один раз (ТЗ v2, P1.7): одно название на один ЖК, отчёт — в админке
@@ -335,6 +325,35 @@ def tick(conn) -> dict:
     return stats
 
 
+def _review_loop(stop: threading.Event) -> None:
+    """Проверка новых спорных пар между циклами загрузки объявлений."""
+    from . import dupreview
+
+    conn = None
+    try:
+        while not stop.is_set():
+            worked = False
+            for offer_queue, name in ((False, "повторы"), (True, "предложения агентов")):
+                if stop.is_set():
+                    break
+                try:
+                    if conn is None:
+                        conn = db.connect()
+                    stats = dupreview.auto_review(conn, limit=8, budget_s=8, learned=True,
+                                                  offer_queue=offer_queue, newest_first=True)
+                    if any(stats.values()):
+                        log.info("DeepSeek · %s · %s", name, stats)
+                    worked |= bool(stats.get("applied") or stats.get("manual"))
+                except Exception:  # noqa: BLE001
+                    if conn is not None:
+                        conn.rollback()
+                    log.exception("Авторазбор DeepSeek не прошёл (%s)", name)
+            stop.wait(1 if worked else 3)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     conn = db.connect()
@@ -354,6 +373,8 @@ def main() -> None:
             db.set_state(conn, "audit_fix", "4")
         except Exception:  # noqa: BLE001
             log.exception("исправление базы не удалось")
+    if llm.available():
+        threading.Thread(target=_review_loop, args=(threading.Event(),), name="duplicate-review", daemon=True).start()
     while True:
         started = time.time()
         stats: dict = {}

@@ -5,7 +5,10 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const n0 = (x) => Number(x || 0).toLocaleString("ru-RU");
-  const percent = (value) => `${n0(Math.round(value * 10000) / 100)}%`;
+  const confidenceFormat = new Intl.NumberFormat("ru-RU", {
+    style: "percent", maximumFractionDigits: 2, roundingMode: "floor",
+  });
+  const percent = (value) => confidenceFormat.format(value).replace(/\s+%$/, "%");
   const ic = (n) => (window.ic ? window.ic(n) : "");
   const day = (ts) => ts ? new Date(ts * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "—";
   const mln = (p, deal) => !p ? "—" : deal === "rent" ? `${n0(Math.round(p / 1000))} тыс. ₽/мес`
@@ -212,7 +215,6 @@
       const kept = p.ai.verdict === "repeat" && p.ai.keep_id;
       const confidence = p.ai.confidence == null ? "" : `<small class="dp-ai-confidence">Уверенность модели ${percent(p.ai.confidence)}</small>`;
       const reason = p.ai.manual_reason || (p.manual_override ? "Пара возвращена на ручную проверку."
-        : !data.training?.ready ? "До набора примеров решение подтверждает администратор."
         : p.learning_slot === 2 && p.ai.applied === false ? "Эта пара оставлена для ручной проверки."
           : "Пара ждёт фоновой проверки.");
       return `<div class="dp-ai ${p.ai.verdict}">${ic("sparkle")}<div class="dp-ai-copy">
@@ -363,7 +365,7 @@
         ${p.status === "unconfirmed" && p.ai?.closure_reason ? `<small>${esc(p.ai.closure_reason)}</small>` : ""}
         ${p.feedback ? `<small>${p.feedback === "accepted" ? "Подсказка подтверждена" : "Подсказка исправлена"}</small>` : ""}
         ${p.lesson?.note ? `<small>${esc(p.lesson.note)}</small>` : ""}
-        ${p.ai?.verdict ? `<small>${p.ai_applied ? `${esc(AI_LABELS[p.ai.verdict])} · ${Math.floor(p.ai.confidence * 100)}%`
+        ${p.ai?.verdict ? `<small>${p.ai_applied ? `${esc(AI_LABELS[p.ai.verdict])} · ${percent(p.ai.confidence)}`
           : `DeepSeek предлагал ${esc(AI_LABELS[p.ai.verdict])}`}</small>` : ""}${evidenceHTML(p.ai)}</div>
       ${["auto", "same"].includes(p.status) ? `<button type="button" class="pill light" data-split="${p.id}">Разделить</button>`
         : (["diff", "market", "repeat", "linked", "unconfirmed"].includes(p.status) || p.kind === "manual_unlink")
@@ -381,12 +383,11 @@
   }
 
   function trainingHTML(training, review) {
-    const active = training.ready && data.ai_enabled;
-    const state = !data.ai_enabled ? "DeepSeek не подключён" : active ? "Авторазбор включён" : "Сбор примеров";
+    const active = data.ai_enabled;
+    const state = active ? "Авторазбор включён" : "DeepSeek не подключён";
     const rule = active
       ? `Авторазбор проверяет всю очередь спорных пар и применяет решения при уверенности от ${percent(training.confidence)}.`
-      : training.ready ? "Набор примеров готов."
-        : `Авторазбор запустится после ${n0(training.required)} ручных решений по каждому варианту. Порог уверенности от ${percent(training.confidence)}.`;
+      : "Ручные решения сохраняются как примеры для DeepSeek.";
     return `<header class="dp-training-head">
       <h2 id="dpTrainingTitle">Обучение DeepSeek</h2>
       <span class="chip${active ? " on" : ""}">${state}</span>
@@ -401,17 +402,15 @@
       <div class="dp-training-counts" role="group" aria-label="Ваши ручные решения">
         ${["repeat", "diff", "market"].map((label) => {
           const count = training.counts[label];
-          const amount = `${n0(count)} из ${n0(training.required)}`;
+          const amount = n0(count);
           return `<div class="dp-training-item">
             <span>${esc(AI_LABELS[label])}</span>
             <b>${amount}</b>
-            <progress value="${Math.min(count, training.required)}" max="${training.required}"
-              aria-label="${esc(AI_LABELS[label])}" aria-valuetext="${amount}"></progress>
           </div>`;
         }).join("")}
       </div>
     </div>
-    <p class="note">${rule}${data.ai_enabled ? " Для подтверждённых изменений цены порог 90%." : ""}</p>
+    <p class="note">${rule}</p>
     ${active ? `<p class="note">В очереди DeepSeek ${n0(data.ai_waiting)} · Решено автоматически ${n0(data.ai_auto)}
       ${data.ai_retry_at > Date.now() / 1000 ? ` · Новые запросы приостановлены до ${esc(day(data.ai_retry_at))}` : ""}</p>` : ""}`;
   }

@@ -8,7 +8,7 @@ from .rules import mask_phones
 
 LABELS = ("repeat", "diff", "market")
 REQUIRED = 300
-CONFIDENCE = 0.80
+CONFIDENCE = 0.75
 LESSON_LIMIT = 600
 FIELDS = {
     "address": ("населённый пункт", "ЖК", "улица", "дом и корпус", "номер квартиры"),
@@ -124,10 +124,14 @@ def examples(conn, profile: dict, *, exclude_pair: int | None = None) -> list[di
             similarity = sum(weights.get(k, 1) for k in common if profile[k] == previous[k])
             if similarity < distance:
                 continue
-            ranked.append((similarity - distance + (5 if explanation else 0), rid,
+            ai = saved.get("ai")
+            confidence = ai.get("confidence") if isinstance(ai, dict) else None
+            corrected = saved.get("feedback") == "rejected" or (
+                type(confidence) in (int, float) and confidence < CONFIDENCE)
+            ranked.append((similarity - distance + (5 if explanation else 0), corrected, rid,
                            {"ручное решение": label, "признаки": previous,
                             **({"пояснение": explanation} if explanation else {}),
                             **({"уточнение администратора": {"вопрос": answer["question"], "ответ": answer["answer"]}}
                                if answer else {})}))
         picked.extend(sorted(ranked, reverse=True)[:2])
-    return [example for _, _, example in sorted(picked, reverse=True)]
+    return [example for _, _, _, example in sorted(picked, reverse=True)]
