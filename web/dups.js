@@ -283,11 +283,12 @@
       result = await call("/api/admin/dups", { id: p.id, ai: true });
     }
     aiInFlight.delete(p.id);
-    if (current() && result.data.price_updated) {
+    if (current() && result.data.applied) {
       corrections.delete(p.id);
       explanationDrafts.delete(p.id);
       answerDrafts.delete(p.id);
-      toast(`Цена обновлена. Оставлена карточка № ${result.data.keep_id}.`);
+      toast(result.data.price_updated ? `Цена обновлена. Оставлена карточка № ${result.data.keep_id}.`
+        : "DeepSeek применил решение автоматически.");
       if (!busy && !loading) return load();
       return;
     }
@@ -407,16 +408,19 @@
         }).join("")}
       </div>
     </div>
-    <p class="note">${rule}${data.ai_enabled ? " Для подтверждённых изменений цены порог 90%." : ""}</p>`;
+    <p class="note">${rule}${data.ai_enabled ? " Для подтверждённых изменений цены порог 90%." : ""}</p>
+    ${active ? `<p class="note">В очереди DeepSeek ${n0(data.ai_waiting)} · Решено автоматически ${n0(data.ai_auto)}
+      ${data.ai_retry_at > Date.now() / 1000 ? ` · Новые запросы приостановлены до ${esc(day(data.ai_retry_at))}` : ""}</p>` : ""}`;
   }
 
   function render() {
     const training = data.training;
     $("dpInfo").hidden = tab !== "training";
-    $("dpLead").textContent = "Решения и пояснения сохраняются как примеры для DeepSeek.";
+    $("dpLead").textContent = data.ai_waiting ? `В очереди DeepSeek ${n0(data.ai_waiting)} пар.`
+      : "Решения и пояснения сохраняются как примеры для DeepSeek.";
     $("dpTraining").hidden = !training || (!comparing() && tab !== "training");
     $("dpTraining").innerHTML = training ? trainingHTML(training, data.ai_review) : "";
-    $("dpTabs").innerHTML = [["open", "В очереди", data.counts.open], ["price", "Только цена", data.counts.price],
+    $("dpTabs").innerHTML = [["open", "Ручной разбор", data.counts.open], ["price", "Только цена", data.counts.price],
       ["auto", "Старые автосклейки", data.counts.auto],
       ["done", "История решений", data.counts.done], ["training", "Обучение"]].map(([k, l, n]) =>
       `<button type="button" class="chip${tab === k ? " on" : ""}" data-tab="${k}">${l}${n == null ? "" : ` <b>${n0(n)}</b>`}</button>`).join("");
@@ -438,6 +442,7 @@
     const pair = pairs[0];
     $("dpBody").innerHTML = pair ? pairHTML(pair) : data.counts[tab]
       ? `<div class="dp-empty"><p>Остались пропущенные пары.</p><button type="button" class="pill" data-reset>Вернуться к пропущенным</button></div>`
+      : data.ai_waiting ? `<p class="dp-empty">В очереди DeepSeek ${n0(data.ai_waiting)} пар. Здесь появятся пары, которым нужно ручное решение.</p>`
       : tab === "price" && !data.price_scan_ready ? `<p class="dp-empty">Проверка опубликованных объявлений выполняется в фоне.</p>`
       : tab === "price" ? `<p class="dp-empty">${ic("check")} Нет пар, где отличается только цена.</p>`
       : `<p class="dp-empty">${ic("check")} Все пары разобраны.</p>`;
@@ -603,5 +608,8 @@
     e.preventDefault();
     decide(v);
   });
+  setInterval(() => {
+    if (data?.ai_waiting && comparing() && !pairs.length && !busy && !loading && !document.hidden) load();
+  }, 8000);
   load();
 })();

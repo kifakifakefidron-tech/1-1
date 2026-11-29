@@ -218,13 +218,21 @@ def tick(conn) -> dict:
         exact = dupreview.resolve_exact_repeats(conn)
         if exact["merged"]:
             stats["exact_repeats"] = exact
-        if price_updates := dupreview.auto_price_review(conn):
-            stats["dup_ai_price"] = price_updates
+    except Exception:  # noqa: BLE001
+        conn.rollback()
+        log.exception("авторазбор точных повторов не прошёл")
+    try:
         if ai_duplicates := dupreview.auto_review(conn, learned=True):
             stats["dup_ai"] = ai_duplicates
     except Exception:  # noqa: BLE001
         conn.rollback()
         log.exception("авторазбор повторов не прошёл")
+    try:
+        if price_updates := dupreview.auto_price_review(conn):
+            stats["dup_ai_price"] = price_updates
+    except Exception:  # noqa: BLE001
+        conn.rollback()
+        log.exception("авторазбор цен не прошёл")
     lap("повторы")
     from . import cxnorm
     cx = cxnorm.maybe_run(conn)   # один раз (ТЗ v2, P1.7): одно название на один ЖК, отчёт — в админке

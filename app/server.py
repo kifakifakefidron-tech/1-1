@@ -3338,7 +3338,7 @@ def dups_page(request: Request, body: dict | None = None):
 
 def api_admin_dups(request: Request, body: dict | None = None):
     """Очередь пар; POST {id, verdict: repeat|diff|market|reopen} сохраняет решение.
-    {id, split} — разделить старую склейку; {id, ai} — получить подсказку и применить подтверждённую цену.
+    {id, split} — разделить старую склейку; {id, ai} — проверить пару и применить уверенное решение.
     {id, question, answer} — записать уточнение и обновить подсказку.
     {phone_groups: текст} — номера одного агента (строка — группа), {phone_group_add: [номера]} — добавить группу."""
     user, err = _need_admin(request)
@@ -3366,10 +3366,10 @@ def api_admin_dups(request: Request, body: dict | None = None):
             saved = dupreview.answer_question(conn, pid, user["id"], b.get("question"), b["answer"])
             if not saved["ok"]:
                 return JSONResponse(saved, status_code=409 if saved.get("stale") else 400)
-            result = dupreview.review_price_ai(conn, pid)
+            result = dupreview.review_queue_hint(conn, pid)
             return JSONResponse({"answers": saved["answers"], **result})
         if b.get("ai"):
-            return JSONResponse(dupreview.review_price_ai(conn, pid))
+            return JSONResponse(dupreview.review_queue_hint(conn, pid))
         if b.get("split"):
             ok = dupreview.split(conn, pid, user["id"])
         else:

@@ -1,6 +1,7 @@
 import json
+import time
 
-from app import accounts, config, dedupe, dup_learning, dupreview, llm, offers, rules
+from app import accounts, config, db, dedupe, dup_learning, dupreview, llm, offers, rules
 
 
 def card(conn, street, house, *, price=4_500_000, unit="м²", text_house=None):
@@ -154,7 +155,8 @@ def test_rechecks_pairs_held_at_old_threshold_and_keeps_price_cutoff(conn, monke
     ai = dupreview.ask_ai(conn, held)["ai"]
     ai.update(manual_reason="Уверенность DeepSeek ниже 90%.", applied=False)
     conn.execute("UPDATE dup_pairs SET learning_slot=2,ai=? WHERE id=?", (json.dumps(ai), held))
-    assert "повторного авторазбора" in dupreview.pairs(conn)["pairs"][0]["ai"]["manual_reason"]
+    queued = dupreview.pairs(conn)
+    assert not queued["pairs"] and queued["ai_waiting"] == 1
     assert dupreview.auto_review(conn, limit=1, learned=True)["applied"] == 1
     assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (held,)).fetchone()[0] == "repeat"
 
@@ -187,6 +189,46 @@ def test_worker_applies_new_saved_hint_to_a_previously_held_pair(conn, monkeypat
     assert conn.execute("SELECT learning_slot FROM dup_pairs WHERE id=?", (pid,)).fetchone()[0] == 2
     assert dupreview.auto_review(conn, learned=True)["applied"] == 1
     assert dupreview.auto_review(conn, learned=True) == {}
+
+
+def test_confident_cached_pair_skips_manual_queue_even_during_api_pause(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(dup_learning, "REQUIRED", 1)
+    conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
+        VALUES (?,?,'agent',?,1,7)""", ((100 + i, 200 + i, label) for i, label in enumerate(dup_learning.LABELS)))
+    high_a, high_b = (card(conn, "Маяковского", "59") for _ in range(2))
+    conn.execute("UPDATE listings SET fragment=? WHERE id=?",
+                 ("Маяковского, 59. Двушка. Переделана кухня, балкон без остекления. Выход на север.", high_b))
+    high = pair(conn, high_a, high_b)
+    low = pair(conn, card(conn, "Домбайская", "59"), card(conn, "Домбайская", "59"))
+    human = pair(conn, card(conn, "Артюшкова", "59"), card(conn, "Артюшкова", "59"), returned=1)
+
+    scores = iter((0.86, 0.84))
+    calls = []
+
+    def model(*args, **kwargs):
+        score = next(scores)
+        calls.append(score)
+        return {"object": "different", "confidence": score}
+
+    monkeypatch.setattr(llm, "ask_json", model)
+    assert dupreview.ask_ai(conn, high)["ai"]["confidence"] == 0.86
+    dupreview.record_review_action(conn, 1, "manual", "repeat", {}, user_id=7)
+    db.set_state(conn, dupreview._AI_RETRY_AT, str(time.time() + 300))
+
+    before = dupreview.pairs(conn)
+    assert [item["id"] for item in before["pairs"]] == [human]
+    assert before["ai_waiting"] == 2 and before["counts"]["open"] == 1
+    assert dupreview.auto_review(conn, learned=True)["applied"] == 1
+    assert calls == [0.86]
+    assert dupreview.pairs(conn, "done")["pairs"][0]["id"] == high
+    assert dupreview.pairs(conn)["ai_waiting"] == 1
+
+    db.set_state(conn, dupreview._AI_RETRY_AT, "0")
+    assert dupreview.auto_review(conn, learned=True)["manual"] == 1
+    after = dupreview.pairs(conn)
+    assert [item["id"] for item in after["pairs"]] == [human, low]
+    assert after["ai_waiting"] == 0 and after["counts"]["open"] == 2 and after["ai_auto"] == 1
 
 
 def aviator(conn, price, ts, *, text_edit=None):
