@@ -330,6 +330,7 @@ def _review_loop(stop: threading.Event) -> None:
     from . import dupreview
 
     conn = None
+    newest_first = True
     try:
         while not stop.is_set():
             worked = False
@@ -340,7 +341,7 @@ def _review_loop(stop: threading.Event) -> None:
                     if conn is None:
                         conn = db.connect()
                     stats = dupreview.auto_review(conn, limit=8, budget_s=8, learned=True,
-                                                  offer_queue=offer_queue, newest_first=True)
+                                                  offer_queue=offer_queue, newest_first=newest_first)
                     if any(stats.values()):
                         log.info("DeepSeek · %s · %s", name, stats)
                     worked |= bool(stats.get("applied") or stats.get("manual"))
@@ -348,6 +349,7 @@ def _review_loop(stop: threading.Event) -> None:
                     if conn is not None:
                         conn.rollback()
                     log.exception("Авторазбор DeepSeek не прошёл (%s)", name)
+            newest_first = not newest_first
             stop.wait(1 if worked else 3)
     finally:
         if conn is not None:

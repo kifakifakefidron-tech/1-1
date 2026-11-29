@@ -18,7 +18,7 @@
   const nav = document.querySelector("header.nav");
   const reviewLayout = new ResizeObserver(syncReviewOffsets);
 
-  let tab = "open", data = null, pairs = [], busy = false, loading = false;
+  let tab = "open", data = null, pairs = [], busy = false, loading = false, refreshingCounters = false;
   const skipped = new Set();
   const aiInFlight = new Set();
   const aiErrors = new Map();
@@ -415,29 +415,43 @@
       ${data.ai_retry_at > Date.now() / 1000 ? ` · Новые запросы приостановлены до ${esc(day(data.ai_retry_at))}` : ""}</p>` : ""}`;
   }
 
-  function render() {
-    const training = data.training;
-    $("dpInfo").hidden = tab !== "training";
-    $("dpLead").textContent = data.ai_waiting ? `В очереди DeepSeek ${n0(data.ai_waiting)} пар.`
-      : "Решения и пояснения сохраняются как примеры для DeepSeek.";
-    $("dpTraining").hidden = !training || (!comparing() && tab !== "training");
-    $("dpTraining").innerHTML = training ? trainingHTML(training, data.ai_review) : "";
-    $("dpTabs").innerHTML = [["open", "Ручной разбор", data.counts.manual ?? data.counts.open],
+  function tabSpecs() {
+    return [["open", "Ручной разбор", data.counts.manual ?? data.counts.open],
       ["offers", "Предложения агентов", data.counts.offers ?? 0], ["price", "Только цена", data.counts.price],
       ["auto", "Старые автосклейки", data.counts.auto],
-      ["done", "История решений", data.counts.done], ["training", "Обучение"]].map(([k, l, n]) =>
-      `<button type="button" class="chip${tab === k ? " on" : ""}" data-tab="${k}">${l}${n == null ? "" : ` <b>${n0(n)}</b>`}</button>`).join("");
-    document.body.classList.toggle("dp-comparing", comparing() && pairs.length > 0);
-    reviewLayout.disconnect();
-    if (comparing()) {
-      renderComparison();
-    } else $("dpBody").innerHTML = tab === "training" ? "" : listHTML();
+      ["done", "История решений", data.counts.done], ["training", "Обучение"]];
+  }
+
+  function renderCounters() {
+    const training = data.training;
+    $("dpLead").textContent = data.ai_enabled && data.ai_recent != null
+      ? `В очереди DeepSeek ${n0(data.ai_waiting)} · за последний час применено ${n0(data.ai_recent)} решений.`
+      : data.ai_waiting ? `В очереди DeepSeek ${n0(data.ai_waiting)} пар.`
+        : "Решения и пояснения сохраняются как примеры для DeepSeek.";
+    $("dpTraining").hidden = !training || (!comparing() && tab !== "training");
+    $("dpTraining").innerHTML = training ? trainingHTML(training, data.ai_review) : "";
+    for (const [key, , count] of tabSpecs()) {
+      const badge = $("dpTabs").querySelector(`[data-tab="${key}"] b`);
+      if (badge) badge.textContent = n0(count);
+    }
     $("dpStats").innerHTML = statsHTML(data.stats || []);
     $("dpAiStats").textContent = [
       data.ai_enabled ? `Решения DeepSeek · ${n0(data.ai_auto)} применено · ${n0(data.ai_unconfirmed)} оставлено раздельно.` : "",
       `Автоматически обновлено цен ${n0(data.price_auto)}.`,
       data.price_excluded ? `Исключено из очереди ${n0(data.price_excluded)} пар с разницей цен от 400 000 ₽.` : "",
     ].filter(Boolean).join(" ");
+  }
+
+  function render() {
+    $("dpInfo").hidden = tab !== "training";
+    $("dpTabs").innerHTML = tabSpecs().map(([k, l, n]) =>
+      `<button type="button" class="chip${tab === k ? " on" : ""}" data-tab="${k}">${l}${n == null ? "" : ` <b>${n0(n)}</b>`}</button>`).join("");
+    renderCounters();
+    document.body.classList.toggle("dp-comparing", comparing() && pairs.length > 0);
+    reviewLayout.disconnect();
+    if (comparing()) {
+      renderComparison();
+    } else $("dpBody").innerHTML = tab === "training" ? "" : listHTML();
     if (!document.activeElement || document.activeElement.id !== "dpGIn") $("dpGroups").innerHTML = groupsHTML(data.phone_groups || []);
   }
 
@@ -483,9 +497,10 @@
     loading = true;
     updateActions();
     const query = new URLSearchParams({ status: tab === "open" ? "manual" : tab === "training" ? "open" : tab });
-    if (comparing() || tab === "training") {
+    if (tab === "training") query.set("view", "summary");
+    if (comparing()) {
       query.set("view", "pair");
-      if (comparing() && skipped.size) query.set("skip", [...skipped].slice(-150).join(","));
+      if (skipped.size) query.set("skip", [...skipped].slice(-150).join(","));
     }
     const r = await call(`/api/admin/dups?${query}`);
     loading = false;
@@ -501,6 +516,18 @@
     if (comparing() && pairs.length) window.scrollTo(0, 0);
     render();
     if (comparing()) requestAI(pairs[0]);
+  }
+
+  async function refreshCounters() {
+    const previous = data;
+    refreshingCounters = true;
+    const result = await call("/api/admin/dups?view=summary");
+    refreshingCounters = false;
+    if (!result.ok || !result.data.counts || data !== previous || busy || loading) return;
+    const hadPairs = comparing() ? queueCount() : 0;
+    data = { ...result.data, pairs };
+    if (comparing() && !pairs.length && queueCount() > hadPairs) return load();
+    renderCounters();
   }
 
   async function decide(v, feedback = corrections.has(pairs[0]?.id) ? "rejected" : null) {
@@ -620,7 +647,10 @@
     decide(v);
   });
   setInterval(() => {
-    if (data?.ai_waiting && comparing() && !pairs.length && !busy && !loading && !document.hidden) load();
-  }, 8000);
+    if (!data?.ai_enabled || (!comparing() && tab !== "training") || refreshingCounters || busy || loading
+        || document.hidden) return;
+    if (comparing() && !pairs.length && data.ai_waiting) load();
+    else refreshCounters();
+  }, 15000);
   load();
 })();

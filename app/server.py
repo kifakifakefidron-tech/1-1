@@ -3402,7 +3402,12 @@ def api_admin_dups(request: Request, body: dict | None = None):
     except ValueError:
         off = 0
     skip = [int(value) for value in q.get("skip", "").split(",")[:150] if value.isascii() and value.isdigit() and len(value) <= 18]
-    limit = 1 if q.get("view") == "pair" and status in ("open", "manual", "offers", "price") else 30
+    view = q.get("view")
+    limit = 30
+    if view == "summary":
+        limit = 0
+    elif view == "pair" and status in ("open", "manual", "offers", "price"):
+        limit = 1
     return JSONResponse(dupreview.pairs(conn, status, limit, off, skip, reviewer_id=user["id"]))
 
 

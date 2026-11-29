@@ -1187,15 +1187,17 @@ def _queue_data(conn: sqlite3.Connection, covered: str, reviewer_id, training, b
         AND NOT {_PRICE_OK}""").fetchone()[0]
     price_auto = conn.execute("""SELECT COUNT(*) FROM dup_pairs
                                  WHERE kind='auto_price_revision' AND status='repeat'""").fetchone()[0]
-    auto_ai = conn.execute("""SELECT COUNT(*) FROM dup_pairs WHERE status IN ('repeat','diff','market','linked')
-        AND COALESCE(user_id,0)=0 AND CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied')=1 END""").fetchone()[0]
+    auto_ai, recent_ai = conn.execute("""SELECT COUNT(*), COUNT(CASE WHEN decided_at>=? THEN 1 END)
+        FROM dup_pairs WHERE status IN ('repeat','diff','market','linked')
+        AND COALESCE(user_id,0)=0 AND CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied')=1 END""",
+        (int(time.time()) - 3600,)).fetchone()
     return {"phone_groups": phonegroups.listing(conn), "counts": {"open": manual, "manual": manual - offer_open,
             "offers": offer_open,
             "price": price_open, "auto": counts.get("auto", 0),
             "done": sum(counts.get(k, 0) for k in _REVIEWED)},
             "price_scan_ready": db.get_state(conn, PRICE_REVISION_SCAN) is not None,
             "price_auto": price_auto,
-            "ai_review": dup_learning.agreement(conn, reviewer_id), "ai_auto": auto_ai,
+            "ai_review": dup_learning.agreement(conn, reviewer_id), "ai_auto": auto_ai, "ai_recent": recent_ai,
             "stats": stats(conn, covered, background=background), "ai_enabled": bool(config.DEEPSEEK_API_KEY),
             "training": training, "price_excluded": price_excluded, "ai_waiting": waiting,
             "ai_retry_at": int(float(db.get_state(conn, _AI_RETRY_AT, "0"))),
@@ -2734,7 +2736,7 @@ def auto_price_review(conn, limit: int = 8, budget_s: float = 8.0, *, include_op
 
 def _learned_review_ids(conn: sqlite3.Connection, limit: int, *, cached_only=False, offer_queue=None,
                         newest_first=False) -> list[int]:
-    """Резервирует свежую пару и часть очереди. Сохранённые ответы применяются раньше новых запросов."""
+    """Выбирает готовые решения перед парами, для которых нужен запрос."""
     queue = "1" if offer_queue is None else _OFFER_QUEUE if offer_queue else f"NOT ({_OFFER_QUEUE})"
     select = f"""SELECT p.id FROM dup_pairs p JOIN listings a ON a.id=p.a
             JOIN listings b ON b.id=p.b WHERE p.status='open' AND a.is_active=1 AND b.is_active=1 AND {_PRICE_OK}
@@ -2751,19 +2753,14 @@ def _learned_review_ids(conn: sqlite3.Connection, limit: int, *, cached_only=Fal
         return []
     covered = _covered_pairs(conn)
     select += " AND p.id NOT IN (SELECT value FROM json_each(?))"
+    order = "p.id DESC" if newest_first else "(p.learning_slot IS 1) DESC,p.id"
     db.flush(conn)
 
     def reserve():
         conn.execute("BEGIN IMMEDIATE")
-        newest = conn.execute(select + " ORDER BY p.id DESC LIMIT 1", (*params, covered)).fetchone() \
-            if newest_first and not cached_only else None
-        first = newest[0] if newest else None
-        rows = conn.execute(select + f""" AND p.id IS NOT ?
+        rows = conn.execute(select + f"""
             ORDER BY CASE WHEN json_valid(p.ai) THEN COALESCE(({_CONFIDENT_HINT}),0) ELSE 0 END DESC,
-                (p.learning_slot IS 1) DESC,p.id LIMIT ?""",
-            (*params, covered, first, limit - bool(newest))).fetchall()
-        if newest:
-            rows.insert(0, newest)
+                {order} LIMIT ?""", (*params, covered, limit)).fetchall()
         conn.executemany("UPDATE dup_pairs SET learning_slot=1 WHERE id=? AND learning_slot IS NOT 1", rows)
         return [pid for (pid,) in rows]
 

@@ -137,6 +137,42 @@ def test_correction_to_uncertain_hint_guides_next_automatic_decision(conn, monke
     assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (new_pair,)).fetchone()[0] == "repeat"
 
 
+def test_slow_new_pairs_do_not_block_ready_automatic_decisions(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    saved = pair(conn, card(conn, "Артюшкова", "59"), card(conn, "Артюшкова", "59"))
+    earlier = pair(conn, card(conn, "Домбайская", "59"), card(conn, "Домбайская", "59"))
+    recent = pair(conn, card(conn, "Маяковского", "59"), card(conn, "Маяковского", "59"))
+    monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
+        "object": "same", "agent": "same", "confidence": 0.90,
+    })
+    assert dupreview.ask_ai(conn, saved)["ai"]["confidence"] == 0.90
+    elapsed = [0]
+    calls = []
+
+    def model(system, payload, max_tokens):
+        elapsed[0] += 9
+        calls.append(json.loads(payload)["объявления"][0]["street"])
+        return {"object": "different", "confidence": 0.72}
+
+    monkeypatch.setattr(dupreview.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(llm, "ask_json", model)
+    stats = dupreview.auto_review(conn, learned=True, newest_first=True, budget_s=8)
+    assert stats["applied"] == stats["manual"] == 1
+    assert calls == ["Маяковского"] and dupreview.pairs(conn)["ai_waiting"] == 1
+    assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (saved,)).fetchone()[0] == "repeat"
+    assert [item["id"] for item in dupreview.pairs(conn)["pairs"]] == [recent]
+
+    pair(conn, card(conn, "Зиповская", "59"), card(conn, "Зиповская", "59"))
+    assert dupreview.auto_review(conn, learned=True, newest_first=False, budget_s=8)["manual"] == 1
+    assert calls == ["Маяковского", "Домбайская"]
+    assert {item["id"] for item in dupreview.pairs(conn)["pairs"]} == {recent, earlier}
+    summary = dupreview.pairs(conn, limit=0)
+    assert summary["pairs"] == [] and summary["ai_auto"] == summary["ai_recent"] == 1
+    conn.execute("UPDATE dup_pairs SET decided_at=? WHERE id=?", (int(time.time()) - 3601, saved))
+    summary = dupreview.pairs(conn, limit=0)
+    assert summary["ai_auto"] == 1 and summary["ai_recent"] == 0
+
+
 def test_bulk_restored_pairs_return_to_background_review(conn, monkeypatch):
     from tools import restore_dup_reviews
 
