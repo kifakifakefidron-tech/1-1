@@ -173,6 +173,61 @@ def test_slow_new_pairs_do_not_block_ready_automatic_decisions(conn, monkeypatch
     assert summary["ai_auto"] == 1 and summary["ai_recent"] == 0
 
 
+def test_matching_checked_copy_is_applied_after_an_older_protection_hold(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    old, fresh = (card(conn, "Домбайская", "59") for _ in range(2))
+    conn.execute("UPDATE listings SET admin_fixed=1 WHERE id=?", (old,))
+    conn.execute("UPDATE listings SET first_seen=40,last_seen=40 WHERE id=?", (fresh,))
+    pid = pair(conn, old, fresh)
+    monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
+        "object": "same", "agent": "same", "confidence": 0.95,
+    })
+    ai = dupreview.ask_ai(conn, pid)["ai"]
+    ai.update(applied=False, background_review_version=2, manual_reason=dupreview._PROTECTED_REPEAT_REASON)
+    conn.execute("UPDATE dup_pairs SET ai=?,learning_slot=2 WHERE id=?", (json.dumps(ai), pid))
+
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Сохранённый ответ должен применяться без нового запроса.")
+
+    monkeypatch.setattr(llm, "ask_json", unexpected_request)
+    assert dupreview.pairs(conn)["ai_waiting"] == 1
+    assert dupreview.auto_review(conn, learned=True)["applied"] == 1
+    row = conn.execute("SELECT status,keep_id,drop_id,ai FROM dup_pairs WHERE id=?", (pid,)).fetchone()
+    assert tuple(row)[:3] == ("repeat", fresh, old)
+    assert json.loads(row["ai"])["confidence"] == 0.95
+    assert tuple(conn.execute("SELECT is_active,admin_fixed FROM listings WHERE id=?", (fresh,)).fetchone()) == (1, 1)
+
+    assert dupreview.undo_card_merge(conn, fresh, pid, 7)["ok"]
+    assert [tuple(row) for row in conn.execute("SELECT is_active,admin_fixed FROM listings ORDER BY id")] == [(1, 1), (1, 0)]
+
+
+def test_exact_repeats_preserve_later_review_and_leave_edited_card_open(conn, monkeypatch):
+    first, second = (card(conn, "Домбайская", "59") for _ in range(2))
+    conn.execute("UPDATE listings SET admin_fixed=1 WHERE id=?", (first,))
+    conn.execute("UPDATE listings SET first_seen=40,last_seen=40 WHERE id=?", (second,))
+    merged_id = pair(conn, first, second)
+
+    reviewed, copy = (card(conn, "Артюшкова", "27") for _ in range(2))
+    conn.execute("UPDATE listings SET admin_fixed=1,admin_fields=? WHERE id=?", ('{"floor":5}', reviewed))
+    edited_id = pair(conn, reviewed, copy)
+    assert dupreview.resolve_exact_repeats(conn, limit=-1, budget_s=None)["merged"] == 1
+    assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (edited_id,)).fetchone()[0] == "open"
+    assert conn.execute("SELECT admin_fixed FROM listings WHERE id=?", (second,)).fetchone()[0] == 1
+
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
+        "object": "same", "agent": "same", "confidence": 0.98,
+    })
+    assert dupreview.auto_review(conn, learned=True)["manual"] == 1
+    assert "ручной проверке" in dupreview.pairs(conn)["pairs"][0]["ai"]["manual_reason"]
+
+    conn.execute("UPDATE listings SET district=?,admin_fixed=1 WHERE id=?", ("Новый район", second))
+    assert dupreview.undo_card_merge(conn, second, merged_id, 7)["ok"]
+    assert tuple(conn.execute("SELECT is_active,admin_fixed,district FROM listings WHERE id=?", (second,)).fetchone()) == (
+        1, 1, "Новый район",
+    )
+
+
 def test_bulk_restored_pairs_return_to_background_review(conn, monkeypatch):
     from tools import restore_dup_reviews
 

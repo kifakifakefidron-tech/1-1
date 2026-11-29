@@ -64,17 +64,20 @@ _OLD_THRESHOLD_REASONS = (
     "Уверенность DeepSeek ниже 80%.",
     "Для автообновления цены нужна уверенность DeepSeek от 90%.",
 )
-_BACKGROUND_REVIEW_VERSION = 2
+_BACKGROUND_REVIEW_VERSION = 3
+_PROTECTED_REPEAT_REASON = "Слияние может затронуть правки, отдельный источник, цену или видео."
 _CONFIDENT_HINT = f"""json_extract(p.ai,'$.verdict') IN {_AI_ACTIONS}
     AND json_type(p.ai,'$.confidence') IN ('integer','real')
     AND json_extract(p.ai,'$.confidence') BETWEEN {dup_learning.CONFIDENCE} AND 1
     AND COALESCE(json_extract(p.ai,'$.question'),'')=''"""
-# Дата возврата влияет на порядок в очереди. При ручном открытии сохраняется user_id.
+# При ручном открытии сохраняется user_id. Версия 3 повторно проверяет запрет слияния, записанный версией 2.
 _BACKGROUND_PENDING = f"""(COALESCE(p.user_id,0)=0 AND
     CASE WHEN p.learning_slot IS NOT 2 OR NOT json_valid(p.ai) THEN 1
          WHEN json_extract(p.ai,'$.applied') IS NULL THEN 1
          WHEN {_CONFIDENT_HINT}
-              AND json_extract(p.ai,'$.background_review_version') IS NOT {_BACKGROUND_REVIEW_VERSION} THEN 1
+              AND json_extract(p.ai,'$.background_review_version') IS NOT {_BACKGROUND_REVIEW_VERSION}
+              AND (json_extract(p.ai,'$.background_review_version') IS NOT 2
+                   OR json_extract(p.ai,'$.manual_reason')='{_PROTECTED_REPEAT_REASON}') THEN 1
          ELSE 0 END)"""
 _AI_REVIEW_VERSION = 4
 _PRICE_CHECK_VERSION = 5
@@ -384,12 +387,18 @@ def _merge_repeat(conn, pid, keep, drop, user_id):
         "SELECT id FROM listing_events WHERE listing_id=?", (d,))],
         "previous": [r[0] for r in conn.execute(
             "SELECT id FROM dup_pairs WHERE status='repeat' AND keep_id=? AND drop_id IS NOT NULL", (k,))]}
+    if (not user_id and drop["admin_fixed"] and not keep["admin_fixed"]
+            and not any(map(_protected_repeat, (keep, drop)))
+            and _same_confirmed_ad(conn, keep, drop)):
+        undo["keep_review"] = {field: keep[field] for field in (*_CONFIRMED_AD_FIELDS, "admin_fields")}
     conn.execute("""UPDATE dup_pairs SET status='repeat', keep_id=?, drop_id=?, undo=?, decided_at=?, returned_decision_at=NULL, user_id=?
                               WHERE id=?""", (k, d, json.dumps(undo), now, user_id, pid))
     conn.execute("""UPDATE listings SET is_active=0, hidden_reason=?, merged_into=? WHERE id=?""",
                  (offers.MERGED_REPEAT, k, d))
     conn.execute("UPDATE listings SET photos=?, seen_count=seen_count+?, owner_user_id=COALESCE(owner_user_id,?) WHERE id=?",
                  (json.dumps(offers._tokens(keep["photos"]) + added, ensure_ascii=False), drop["seen_count"], drop["owner_user_id"], k))
+    if "keep_review" in undo:
+        conn.execute("UPDATE listings SET admin_fixed=1 WHERE id=?", (k,))
     conn.execute("UPDATE listing_events SET listing_id=? WHERE listing_id=?", (k, d))
     undo["refs"] = repeat_refs.move(conn, k, d, reversible=True)
     conn.execute("UPDATE dup_pairs SET undo=? WHERE id=?", (json.dumps(undo), pid))
@@ -403,7 +412,7 @@ def _reopen_repeat(conn, pair):
     from . import repeat_refs
 
     k, d = pair["keep_id"], pair["drop_id"]
-    keep = conn.execute("SELECT photos FROM listings WHERE id=? AND is_active=1", (k,)).fetchone()
+    keep = conn.execute("SELECT * FROM listings WHERE id=? AND is_active=1", (k,)).fetchone()
     drop = conn.execute("SELECT seen_count FROM listings WHERE id=? AND merged_into=? AND hidden_reason=?",
                         (d, k, offers.MERGED_REPEAT)).fetchone()
     if not keep or not drop:
@@ -426,6 +435,9 @@ def _reopen_repeat(conn, pair):
     if "owner_before" in undo:
         conn.execute("UPDATE listings SET owner_user_id=? WHERE id=? AND owner_user_id IS ?",
                      (undo["owner_before"], k, undo["owner_after"]))
+    if ((review := undo.get("keep_review")) and all(keep[field] == value for field, value in review.items())
+            and not _has_review_edits(conn, k)):
+        conn.execute("UPDATE listings SET admin_fixed=0 WHERE id=? AND admin_fixed=1", (k,))
     if undo.get("refs"):
         repeat_refs.restore(conn, k, d, undo["refs"])
     return None
@@ -2102,9 +2114,37 @@ def _repeat_contact_confirmed(agents, *, shared_phone: bool) -> bool:
 
 def _protected_repeat(card):
     return card["source"] != "chat" or any(card[field] for field in (
-        "ext_id", "multi_units", "price_doubt", "price_fixed", "admin_fixed", "owner_edited_at",
+        "ext_id", "multi_units", "price_doubt", "price_fixed", "owner_edited_at",
         "sold_at", "video_file", "kinescope_url",
     ))
+
+
+_CONFIRMED_AD_FIELDS = (*_AI_FIELDS, "repair", "repair_doubt", "extra_districts", "lat", "lon",
+                        "geo_status", "geo_src", "district_src", "deal_fixed", "price_gap_reviewed")
+_REVIEW_ALERT_FIELDS = ("agent_fixed", "addr_complaint", "place_conflict", "parse_dispute")
+
+
+def _has_review_edits(conn, a, b=None):
+    return conn.execute("SELECT 1 FROM listing_edits WHERE listing_id IN (?,?) AND reverted=0 LIMIT 1",
+                        (a, b)).fetchone() is not None
+
+
+def _same_confirmed_ad(conn, a, b) -> bool:
+    """Отметку проверки можно перенести на ту же публикацию с теми же данными."""
+    if (any(a[field] != b[field] for field in _CONFIRMED_AD_FIELDS)
+            or any(row[field] for row in (a, b) for field in _REVIEW_ALERT_FIELDS)
+            or _different_owners(a, b)):
+        return False
+    try:
+        if any(json.loads(row["admin_fields"] or "{}") != {} for row in (a, b)):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return _exact_repeat_kind(a, b) == "text" and not _has_review_edits(conn, a["id"], b["id"])
+
+
+def _different_owners(a, b):
+    return bool(a["owner_user_id"] and b["owner_user_id"] and a["owner_user_id"] != b["owner_user_id"])
 
 
 _EXACT_PENDING = "p.status IN ('open','unconfirmed') AND COALESCE(p.user_id,0)=0"
@@ -2120,7 +2160,9 @@ def _exact_repeat_rows(conn, pair):
         return None
     if (a["id"] == b["id"] or not (a["is_active"] and b["is_active"]) or
             any(map(_protected_repeat, rows)) or offers.identity_conflict(a, b) or
-            (a["owner_user_id"] and b["owner_user_id"] and a["owner_user_id"] != b["owner_user_id"])):
+            _different_owners(a, b)):
+        return None
+    if (a["admin_fixed"] or b["admin_fixed"]) and not _same_confirmed_ad(conn, a, b):
         return None
     return rows
 
@@ -2237,7 +2279,11 @@ def _review_guard(conn, cards, ai, *, load_groups=None, price_copy=False, learne
             return "Нужно подтвердить квартиру по её номеру, фотографиям или совпадающему подробному описанию."
     if verdict == "repeat":
         if any(map(_protected_repeat, cards)):
-            return "Слияние может затронуть правки, отдельный источник, цену или видео."
+            return _PROTECTED_REPEAT_REASON
+        if a["admin_fixed"] or b["admin_fixed"]:
+            original = conn.execute("SELECT * FROM listings WHERE id IN (?,?)", (a["id"], b["id"])).fetchall()
+            if len(original) != 2 or not _same_confirmed_ad(conn, *original):
+                return "Нужно сверить данные карточки, отмеченной при ручной проверке."
         if not (_repeat_contact_confirmed(agents, shared_phone=shared_phone)
                 or (learned and _matching_sender_copy(conn, cards, agents))):
             return "Нужно подтвердить общий контакт агента."
@@ -2307,7 +2353,7 @@ def _price_only_reason(conn, cards, ai) -> str | None:
         return f"Уверенность DeepSeek ниже {AI_AUTO_CONFIDENCE:.0%}."
     if ai.get("question"):
         return "DeepSeek ждёт ответа на уточняющий вопрос."
-    if a["owner_user_id"] and b["owner_user_id"] and a["owner_user_id"] != b["owner_user_id"]:
+    if _different_owners(a, b):
         return "Карточки принадлежат разным аккаунтам."
     bodies = _price_bodies(cards)
     if bodies is None:
