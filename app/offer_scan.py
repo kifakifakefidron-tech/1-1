@@ -1,0 +1,183 @@
+"""Отдельная сверка предложений разных агентов по квартире и фотографиям."""
+from __future__ import annotations
+
+from collections import defaultdict
+from itertools import combinations, zip_longest
+import json
+import time
+
+from . import db, offers, phonegroups
+
+
+_CURSOR = "offer_identity_scan_id"
+_COLS = """id,is_active,type,deal,street,house,complex,settlement,rooms,room_kind,floor,floors,area,land,
+    price,price_doubt,phones,phone_roles,ext_id,owner_user_id,source,fragment,description,photos"""
+_FLATS = "is_active=1 AND type IN ('flat','new')"
+_PHOTO_NEIGHBORS = 32
+_UNIT = "Совпали полный адрес и номер квартиры"
+_FRAMES = "Совпали два отдельных кадра интерьера"
+_ONE_FRAME = "Совпал кадр интерьера"
+_COMPETING = "Фотографии совпали у предложений с разными данными квартиры"
+
+
+def _keys(row):
+    complex_key, street = offers.place_keys(row)
+    if not street and not complex_key:
+        street, _, _ = offers.review_address(row)
+    return ({(row["deal"], name, value) for name, value in (("complex", complex_key), ("street", street)) if value}
+            | {(row["deal"], "photo", key) for key in offers._photo_keys(row["photos"])})
+
+
+def _unit_key(row):
+    unit = offers.unit_number(row)
+    if unit is None:
+        return None
+    street, house, conflict = offers.review_address(row)
+    return (street, house, unit) if street and house and not conflict else None
+
+
+def _neighbors(row, rows, buckets):
+    ids = {lid for key in _keys(row) for lid in buckets[key]}
+    ids.discard(row["id"])
+    return (rows[lid] for lid in sorted(ids))
+
+
+def _evidence(row, candidates, agents):
+    from . import offer_photos
+
+    own_agent = agents[row["id"]]
+    if own_agent[0] == "listing":
+        return []
+    unit = _unit_key(row)
+    own_urls = offers._tokens(row["photos"])
+    own_keys = offers._photo_keys(own_urls)
+    units, ranked = [], []
+    for other in candidates:
+        agent = agents[other["id"]]
+        if (agent == own_agent or agent[0] == "listing"
+                or (own_agent[0] == agent[0] == "phones" and not own_agent[1].isdisjoint(agent[1]))
+                or offers.review_price_gap(row, other)):
+            continue
+        if unit is not None and unit == _unit_key(other) and not offers.identity_conflict(row, other):
+            units.append((other, _UNIT, False))
+            continue
+        if not own_urls or not other["photos"] or offers.review_area_close(row["area"], other["area"]) is False:
+            continue
+        keys = offers._photo_keys(other["photos"])
+        if keys:
+            rank = (bool(own_keys & keys), bool(row["house"] and offers.house_key(row["house"]) == offers.house_key(other["house"])),
+                    row["floor"] is not None and row["floor"] == other["floor"],
+                    -abs((row["area"] or 0) - (other["area"] or 0)), other["id"])
+            ranked.append((other, rank))
+
+    photographic = []
+    if ranked and (frames := offer_photos.frames(own_urls)):
+        for other, _ in sorted(ranked, key=lambda item: item[1], reverse=True)[:_PHOTO_NEIGHBORS]:
+            count = offer_photos.shared_frames(frames, offer_photos.frames(offers._tokens(other["photos"])))
+            if count:
+                photographic.append((other, count))
+    corroborated = [row, *(other for other, count in photographic if count >= 2)]
+    ambiguity = any(offers.identity_conflict(a, b, allow_partial=True) for a, b in combinations(corroborated, 2))
+    return units + [
+        (other, _FRAMES if count >= 2 else _ONE_FRAME, ambiguity
+         or offers.identity_conflict(row, other, allow_partial=True)
+         or not any(a and a == b for a, b in zip(offers.place_keys(row), offers.place_keys(other))))
+        for other, count in photographic
+    ]
+
+
+def _save(conn, row, other, evidence, ambiguous):
+    from . import dupreview
+
+    a, b = sorted((row["id"], other["id"]))
+    existing = conn.execute("SELECT * FROM dup_pairs WHERE a=? AND b=?", (a, b)).fetchone()
+    if existing and (existing["user_id"] or existing["status"] in ("same", "repeat", "split", "linked")
+                     or existing["kind"] == offers.VERIFIED_KIND and existing["status"] == "market"):
+        return None
+    cards = [dupreview._card(conn, lid) for lid in (a, b)]
+    if not all(cards):
+        return None
+    agents = [offers.agent_key(card) for card in cards]
+    shared_phone = dupreview._shared_review_phone(cards)
+    if dupreview._review_same_agent(*agents, shared_phone=shared_phone) is not False or dupreview._matching_sender_copy(conn, cards, agents):
+        return None
+    if existing and existing["status"] == "market":
+        group = offers.groups(conn).get(a, ())
+        if any(card["id"] == b for card in group):
+            return None
+    reasons = [evidence]
+    if ambiguous:
+        reasons.append(_COMPETING)
+    score = .95 if evidence != _ONE_FRAME else .86
+    now = int(time.time())
+    kind = offers.AMBIGUOUS_KIND if ambiguous else "offer_review"
+    if existing and existing["status"] == "diff" and evidence == _ONE_FRAME:
+        return None
+    if existing and existing["status"] == "open" and (
+        existing["kind"] == kind and existing["why"] == json.dumps(reasons, ensure_ascii=False)
+    ):
+        # У пары уже есть эти признаки. Открытые пары проверяет DeepSeek.
+        return None
+
+    if not ambiguous and evidence != _ONE_FRAME:
+        if dupreview.apply_verified_offer(conn, a, b, reasons, now):
+            return "linked"
+        reasons.append("Связь требует сверки с уже собранной группой")
+        kind = offers.AMBIGUOUS_KIND
+    conn.execute("""INSERT INTO dup_pairs(a,b,kind,score,why,created_at)
+        VALUES (?,?,?,?,?,?) ON CONFLICT(a,b) DO UPDATE SET kind=excluded.kind,score=excluded.score,why=excluded.why,
+            status='open',ai=NULL,learning_slot=NULL,decided_at=NULL
+        WHERE COALESCE(dup_pairs.user_id,0)=0 AND dup_pairs.status IN ('open','diff','gone','market','unconfirmed')""",
+        (a, b, kind, score, json.dumps(reasons, ensure_ascii=False), now))
+    return "queued"
+
+
+def run(conn, limit=80, budget_s=4.0):
+    """Новые и изменённые карточки плюс один проход по уже опубликованному каталогу."""
+    cursor = int(db.get_state(conn, _CURSOR, "0"))
+    pending = dict(conn.execute("""SELECT listing_id,revision FROM offer_changes ORDER BY listing_id DESC LIMIT ?""",
+                                (max(1, limit // 2),)))
+    history = [lid for (lid,) in conn.execute(f"SELECT id FROM listings WHERE id>? AND {_FLATS} ORDER BY id LIMIT ?", (cursor, limit))]
+    if not pending and not history:
+        return {}
+    targets = list(dict.fromkeys(lid for pair in zip_longest(pending, history) for lid in pair if lid is not None))[:limit]
+    historical = set(history)
+    completed = set()
+    next_history = 0
+    if history and history[0] not in targets:
+        targets[-1] = history[0]
+    db.flush(conn)
+    phonegroups.refresh(conn)
+    rows = {row["id"]: row for row in conn.execute(f"SELECT {_COLS} FROM listings WHERE {_FLATS}")}
+    agents = {lid: offers.agent_key(row) for lid, row in rows.items()}
+    buckets = defaultdict(set)
+    for lid, row in rows.items():
+        for key in _keys(row):
+            buckets[key].add(lid)
+    stats = {"checked": 0, "linked": 0, "queued": 0}
+    deadline = time.monotonic() + budget_s
+    for lid in targets:
+        row = rows.get(lid)
+        evidence = _evidence(row, _neighbors(row, rows, buckets), agents) if row else ()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(f"SELECT {_COLS} FROM listings WHERE id=? AND {_FLATS}", (lid,)).fetchone()
+            if current == row:
+                for other, signal, ambiguous in evidence:
+                    latest = conn.execute(f"SELECT {_COLS} FROM listings WHERE id=? AND {_FLATS}", (other["id"],)).fetchone()
+                    if latest == other and (outcome := _save(conn, row, other, signal, ambiguous)):
+                        stats[outcome] += 1
+                if lid in pending:
+                    conn.execute("DELETE FROM offer_changes WHERE listing_id=? AND revision=?", (lid, pending[lid]))
+            if lid in historical:
+                completed.add(lid)
+                while next_history < len(history) and history[next_history] in completed:
+                    next_history += 1
+                if next_history and history[next_history - 1] != cursor:
+                    cursor = history[next_history - 1]
+                    conn.execute("""INSERT INTO state(key,value) VALUES (?,?)
+                                    ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (_CURSOR, str(cursor)))
+        stats["checked"] += 1
+        if time.monotonic() >= deadline and (not history or next_history or not pending):
+            break
+    return stats

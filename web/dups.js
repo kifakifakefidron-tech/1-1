@@ -23,7 +23,8 @@
   const explanationDrafts = new Map();
   const answerDrafts = new Map();
   const KEYS = { "1": "repeat", "2": "diff", "3": "market", ArrowRight: "skip" };
-  const comparing = () => tab === "open" || tab === "price";
+  const comparing = () => ["open", "offers", "price"].includes(tab);
+  const queueCount = () => tab === "open" ? data.counts.manual ?? data.counts.open : data.counts[tab];
   const AI_LABELS = {
     repeat: "1 · Один объект", diff: "2 · Разные объекты",
     market: "3 · Один объект, разные агенты",
@@ -155,7 +156,7 @@
     return `<section class="dp-pair" data-anchor="${p.a.id}" data-pid="${p.id}">
       <header class="dp-head">
         <span class="mark">${esc(p.kind_label)}</span>
-        <span class="dp-count">Пар в очереди: ${n0(data.counts[tab])}</span>
+        <span class="dp-count">Пар в очереди: ${n0(queueCount())}</span>
       </header>
       <div class="dp-acts" id="dpActions" role="group" aria-label="Решение по паре">
         <button type="button" class="pill" data-v="repeat" title="Оставить цену и текст выбранной карточки и объединить фото"><kbd>1</kbd> Один объект</button>
@@ -366,7 +367,7 @@
           : `DeepSeek предлагал ${esc(AI_LABELS[p.ai.verdict])}`}</small>` : ""}${evidenceHTML(p.ai)}</div>
       ${["auto", "same"].includes(p.status) ? `<button type="button" class="pill light" data-split="${p.id}">Разделить</button>`
         : (["diff", "market", "repeat", "linked", "unconfirmed"].includes(p.status) || p.kind === "manual_unlink")
-          ? `<button type="button" class="pill light" data-reopen="${p.id}">${p.merged ? "Отменить объединение" : "Проверить вручную"}</button>` : ""}
+          ? `<button type="button" class="pill light" data-reopen="${p.id}" data-reopen-tab="${p.offer_review ? "offers" : "open"}">${p.merged ? "Отменить объединение" : "Проверить вручную"}</button>` : ""}
     </div>`;
     }).join("")}</div>`;
   }
@@ -422,7 +423,8 @@
       : "Решения и пояснения сохраняются как примеры для DeepSeek.";
     $("dpTraining").hidden = !training || (!comparing() && tab !== "training");
     $("dpTraining").innerHTML = training ? trainingHTML(training, data.ai_review) : "";
-    $("dpTabs").innerHTML = [["open", "Ручной разбор", data.counts.open], ["price", "Только цена", data.counts.price],
+    $("dpTabs").innerHTML = [["open", "Ручной разбор", data.counts.manual ?? data.counts.open],
+      ["offers", "Предложения агентов", data.counts.offers ?? 0], ["price", "Только цена", data.counts.price],
       ["auto", "Старые автосклейки", data.counts.auto],
       ["done", "История решений", data.counts.done], ["training", "Обучение"]].map(([k, l, n]) =>
       `<button type="button" class="chip${tab === k ? " on" : ""}" data-tab="${k}">${l}${n == null ? "" : ` <b>${n0(n)}</b>`}</button>`).join("");
@@ -442,11 +444,12 @@
 
   function renderComparison() {
     const pair = pairs[0];
-    $("dpBody").innerHTML = pair ? pairHTML(pair) : data.counts[tab]
+    $("dpBody").innerHTML = pair ? pairHTML(pair) : queueCount()
       ? `<div class="dp-empty"><p>Остались пропущенные пары.</p><button type="button" class="pill" data-reset>Вернуться к пропущенным</button></div>`
       : data.ai_waiting ? `<p class="dp-empty">В очереди DeepSeek ${n0(data.ai_waiting)} пар. Здесь появятся пары, которым нужно ручное решение.</p>`
       : tab === "price" && !data.price_scan_ready ? `<p class="dp-empty">Проверка опубликованных объявлений выполняется в фоне.</p>`
       : tab === "price" ? `<p class="dp-empty">${ic("check")} Нет пар, где отличается только цена.</p>`
+      : tab === "offers" ? `<p class="dp-empty">${ic("check")} Предложения агентов сверены.</p>`
       : `<p class="dp-empty">${ic("check")} Все пары разобраны.</p>`;
     if (tab === "price" && data.price_auto && !pair) {
       $("dpBody").insertAdjacentHTML("afterbegin", `<p class="note">Автоматически объединено версий <strong>${n0(data.price_auto)}</strong>
@@ -480,7 +483,7 @@
   async function load() {
     loading = true;
     updateActions();
-    const query = new URLSearchParams({ status: tab === "training" ? "open" : tab });
+    const query = new URLSearchParams({ status: tab === "open" ? "manual" : tab === "training" ? "open" : tab });
     if (comparing() || tab === "training") {
       query.set("view", "pair");
       if (comparing() && skipped.size) query.set("skip", [...skipped].slice(-150).join(","));
@@ -581,7 +584,7 @@
       busy = false;
       if (r.ok && r.data.ok) {
         skipped.delete(id);
-        tab = "open";
+        tab = t.dataset.reopenTab || "open";
       }
       toast(r.ok ? "Пара открыта для ручной проверки" : r.data.error || "Статус пары уже изменился");
       return load();

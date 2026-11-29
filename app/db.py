@@ -368,6 +368,7 @@ CREATE INDEX IF NOT EXISTS ix_dup_pairs_undo_keep ON dup_pairs (keep_id)
 CREATE INDEX IF NOT EXISTS ix_dup_auto_price_keep ON dup_pairs (keep_id, drop_id)
     WHERE status = 'repeat' AND kind = 'auto_price_revision';
 CREATE TABLE IF NOT EXISTS dup_changed (listing_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS offer_changes (listing_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS notes (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, listing_id INTEGER NOT NULL,
     text TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (user_id, listing_id)
@@ -554,6 +555,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
                         "fragment", "description", "photos", "article", "owner_user_id", "ext_id", "source",
                         "multi_units", "price_fixed", "admin_fixed", "video_file", "kinescope_url")
     changes = " OR ".join(f"OLD.{field} IS NOT NEW.{field}" for field in evidence_columns)
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS trg_offer_insert
+        AFTER INSERT ON listings WHEN NEW.is_active=1 AND NEW.type IN ('flat','new')
+        BEGIN INSERT OR IGNORE INTO offer_changes(listing_id) VALUES (NEW.id); END""")
+    conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_offer_update
+        AFTER UPDATE OF is_active,{','.join(evidence_columns)} ON listings
+        WHEN NEW.is_active=1 AND NEW.type IN ('flat','new') AND (OLD.is_active IS NOT NEW.is_active OR {changes})
+        BEGIN
+            INSERT INTO offer_changes(listing_id) VALUES (NEW.id)
+            ON CONFLICT(listing_id) DO UPDATE SET revision=revision+1;
+        END""")
     conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_dup_evidence_v1
                      AFTER UPDATE OF {','.join(evidence_columns)} ON listings WHEN {changes}
                      BEGIN

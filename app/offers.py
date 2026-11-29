@@ -16,6 +16,9 @@ from .textnorm import words
 CHAT_PHOTO = re.compile(r"/photos/\d+/([a-f0-9]{16})\.[a-z0-9]+$")
 LINK_STATUSES = ("market", "repeat", "linked")
 LINK_TYPES = str(LINK_STATUSES)
+VERIFIED_KIND = "offer_identity"
+AMBIGUOUS_KIND = "offer_ambiguous"
+REVIEW_KINDS = ("offer_review", "offer_peer", VERIFIED_KIND, AMBIGUOUS_KIND)
 MERGED_REPEAT = "dup_repeat"
 REVIEW_AREA_TOLERANCE_M2 = 2
 REVIEW_PRICE_GAP = 400_000
@@ -200,11 +203,19 @@ def _conflicts(a, b, place_a, place_b, *, for_review: bool = False, houses=None)
             or dedupe._close(a["land"], b["land"], 0.04, 0.3) is False)
 
 
-def identity_conflict(a, b) -> bool:
+def different_buildings(a, b, *, allow_partial=False):
+    if not _different(a, b):
+        return False
+    return not allow_partial or (a != _CORPUS_SUFFIX.sub("", b) and b != _CORPUS_SUFFIX.sub("", a))
+
+
+def identity_conflict(a, b, *, allow_partial=False) -> bool:
     if a["deal"] != b["deal"] or property_type(a["type"]) != property_type(b["type"]):
         return True
     street_a, house_a, conflict_a = review_address(a)
     street_b, house_b, conflict_b = review_address(b)
+    if not different_buildings(house_a, house_b, allow_partial=allow_partial):
+        house_a = house_b = house_a or house_b
     return conflict_a or conflict_b or _unit_details_conflict(a, b) or _conflicts(
         a, b, (geo.complex_key(a["complex"]), street_a), (geo.complex_key(b["complex"]), street_b),
         for_review=True, houses=(house_a, house_b))
@@ -416,15 +427,24 @@ def first_publication(rows, archived: dict) -> tuple[int, int, int]:
 
 
 def _build_groups(conn: sqlite3.Connection):
-    """Автоматические группы требуют попарного совпадения. Для подтверждённых пар допустима связь через общее предложение."""
+    """Подтверждённая связь переносится через участника при совместимых известных данных."""
+    from .dup_learning import CONFIDENCE
+
     stored = conn.execute(f"""
         SELECT a, b, status, user_id, CASE WHEN user_id IS NULL OR user_id=0 THEN
-            CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied') END END AS ai_applied
+            CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied') END END AS ai_applied,
+            kind, CASE WHEN json_valid(ai) THEN
+                CASE WHEN json_type(ai,'$.confidence') IN ('real','integer')
+                    THEN json_extract(ai,'$.confidence') END END AS confidence
         FROM dup_pairs WHERE (status IN {LINK_TYPES} OR status IN ('diff','split'))
         AND NOT (status = 'market' AND kind = 'offer_photo' AND COALESCE(user_id,0)=0
                  AND COALESCE(CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied') END,0)=0)""").fetchall()
-    decisions = {(a, b): status for a, b, status, _, _ in stored}
-    manual_links = {(a, b) for a, b, status, user_id, _ in stored if status == "market" and (user_id or 0) > 0}
+    decisions = {(a, b): status for a, b, status, *_ in stored}
+    manual_links = {(a, b) for a, b, status, user_id, *_ in stored if status == "market" and (user_id or 0) > 0}
+    verified_links = manual_links | {
+        (a, b) for a, b, status, _, applied, kind, confidence in stored
+        if status == "market" and (kind == VERIFIED_KIND or (applied and CONFIDENCE <= (confidence or 0) <= 1))
+    }
     aliases = dict(conn.execute("SELECT id, merged_into FROM listings WHERE hidden_reason=? AND merged_into IS NOT NULL",
                                 (MERGED_REPEAT,)))
 
@@ -445,9 +465,11 @@ def _build_groups(conn: sqlite3.Connection):
              AND CASE WHEN json_valid(l.photos) THEN json_array_length(l.photos) >= 1 ELSE 0 END)
             OR l.id IN (SELECT a FROM dup_pairs WHERE status IN {LINK_TYPES}
                         UNION SELECT b FROM dup_pairs WHERE status IN {LINK_TYPES}))""")}
-    for a, b, status, _, ai_applied in stored:
-        if status in ("market", "linked") and ai_applied and a in rows and b in rows and identity_conflict(rows[a], rows[b]):
+    for a, b, status, user_id, ai_applied, kind, _ in stored:
+        if (status in ("market", "linked") and not user_id and (ai_applied or kind == VERIFIED_KIND)
+                and a in rows and b in rows and identity_conflict(rows[a], rows[b], allow_partial=(a, b) in verified_links)):
             decisions[a, b] = "diff"
+            verified_links.discard((a, b))
     repeats = _repeat_ids(decisions)
     if aliases:
         # Прямой вердикт по двум оставшимся карточкам важнее любой связи их прежних версий.
@@ -457,6 +479,8 @@ def _build_groups(conn: sqlite3.Connection):
                 decisions[pair] = status
                 if (a, b) in manual_links:
                     manual_links.add(pair)
+                if (a, b) in verified_links:
+                    verified_links.add(pair)
     approved = sorted(((a, b) for (a, b), status in decisions.items() if status in LINK_STATUSES
                        and a in rows and b in rows and rows[a]["deal"] == rows[b]["deal"]),
                       key=lambda pair: (decisions[pair] == "linked", decisions[pair] != "repeat", pair not in manual_links, pair))
@@ -486,6 +510,7 @@ def _build_groups(conn: sqlite3.Connection):
             if pair not in decisions and not review_price_gap(rows[a], rows[b]) and not identity_conflict(rows[a], rows[b]) \
                     and _matching_photos(rows[a], rows[b], photos_a & photos_b, single_photo, exact=same_contact):
                 pairs.add(pair)
+    verified_roots = _connected_ids(pairs.difference(approved) | verified_links.intersection(approved))
 
     def family(lid):
         return repeats.get(lid, lid)
@@ -496,10 +521,12 @@ def _build_groups(conn: sqlite3.Connection):
         pair = min(a, b), max(a, b)
         if pair in pairs:
             return True
-        if not confirmed or pair in decisions or identity_conflict(rows[a], rows[b]):
+        if not confirmed or pair in decisions:
             return False
-        if a in confirmed_roots and confirmed_roots[a] == confirmed_roots.get(b):
-            return True
+        if a in verified_roots and verified_roots[a] == verified_roots.get(b):
+            return not identity_conflict(rows[a], rows[b], allow_partial=True)
+        if identity_conflict(rows[a], rows[b]):
+            return False
         if same_unit_details(rows[a], rows[b]):
             return True
         families = tuple(sorted((family(a), family(b))))
@@ -520,7 +547,7 @@ def _build_groups(conn: sqlite3.Connection):
                 manual_groups.add(group)
     auto = {(a, b) for a, b in pairs.difference(approved) if a in linked and linked[a] == linked.get(b)
             and contact_keys(rows[a]).isdisjoint(contact_keys(rows[b]))}
-    return rows, set(linked.values()), auto, repeats, confirmed_roots
+    return rows, set(linked.values()), auto, repeats, confirmed_roots, verified_roots
 
 
 def photo_matches(conn: sqlite3.Connection) -> set[tuple[int, int]]:
@@ -529,7 +556,7 @@ def photo_matches(conn: sqlite3.Connection) -> set[tuple[int, int]]:
 
 
 def groups(conn: sqlite3.Connection, hide_user: int | None = None) -> dict:
-    rows, groups, _, repeats, _ = _build_groups(conn)
+    rows, groups, _, repeats, _, _ = _build_groups(conn)
     hidden = hidden_ids(conn, hide_user)
     result = {}
     for ids in groups:
@@ -543,8 +570,14 @@ def groups(conn: sqlite3.Connection, hide_user: int | None = None) -> dict:
 
 def confirmed_group_ids(conn: sqlite3.Connection) -> dict[int, tuple[int, int]]:
     """Общая группа и цепочка ручных связей для уже подтверждённых предложений."""
-    _, groups, _, _, confirmed_roots = _build_groups(conn)
-    return {lid: (members[0], confirmed_roots[lid]) for members in groups for lid in members if lid in confirmed_roots}
+    manual, _ = review_group_ids(conn)
+    return manual
+
+
+def review_group_ids(conn: sqlite3.Connection):
+    _, groups, _, _, manual, verified = _build_groups(conn)
+    return tuple({lid: (members[0], roots[lid]) for members in groups for lid in members if lid in roots}
+                 for roots in (manual, verified))
 
 
 def for_listing(conn: sqlite3.Connection, row: sqlite3.Row, hide_user: int | None = None):

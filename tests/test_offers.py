@@ -1,7 +1,7 @@
 import json
 import time
 
-from app import config, dedupe, dupfix, dupreview, hooks, ingest, offers, search
+from app import config, dedupe, dupfix, dup_learning, dupreview, hooks, ingest, llm, offer_scan, offers, search
 
 
 def listing(conn, phone, *, price=6800000, floor=16, house="59", media=("a", "b"), deal="sale"):
@@ -53,6 +53,123 @@ def test_shared_layout_alone_and_other_addresses_stay_separate(conn):
     listing(conn, "79000000005", deal="rent")
     listing(conn, "79000000001")
     assert a not in offers.groups(conn)
+
+
+def test_existing_apartments_are_checked_by_full_address_and_unit(conn):
+    first = listing(conn, "79000000001", house="55 корп. 8", media=())
+    second = listing(conn, "79000000002", house="55к8", media=(), price=6900000)
+    neighbor = listing(conn, "79000000003", house="55к9", media=())
+    conn.execute("UPDATE listings SET description='Квартира № 102' WHERE id IN (?,?,?)", (first, second, neighbor))
+    conn.execute("DELETE FROM offer_changes")  # карточки были в базе до запуска нового прохода
+
+    assert offer_scan.run(conn)["linked"] == 1
+    index = offers.groups(conn)
+    assert {row["id"] for row in index[first]} == {first, second}
+    assert neighbor not in index
+    assert len(search.search(conn, search.Query(), int(time.time()), False, group_offers=True)["items"]) == 2
+    assert dupreview.detach_offer(conn, second, 7)["ok"]
+    conn.execute("UPDATE listings SET description=description || char(10) WHERE id=?", (second,))
+    assert offer_scan.run(conn)["linked"] == 0
+    assert second not in offers.groups(conn)
+
+
+def test_reordered_collage_joins_a_group_after_the_photo_arrives(conn, monkeypatch, tmp_path):
+    import numpy as np
+    from PIL import Image
+
+    monkeypatch.setattr(config, "PHOTOS_DIR", str(tmp_path))
+    a = listing(conn, "79000000001", house="55к8", floor=7, media=(), price=3900000)
+    b = listing(conn, "79000000002", house="55к8", floor=7, media=(), price=3950000)
+    c = listing(conn, "79000000003", house="55", floor=None, media=(), price=3900000)
+    conn.execute("UPDATE listings SET area=23 WHERE id IN (?,?)", (a, b))
+    conn.execute("UPDATE listings SET area=21,floors=NULL WHERE id=?", (c,))
+    conn.execute("INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id) VALUES (?,?,'offer_review','market',1,7)", (a, b))
+
+    rng = np.random.default_rng(14)
+    frames = [Image.fromarray(rng.integers(35, 220, (12, 12, 3), dtype=np.uint8)).resize((128, 128), Image.Resampling.BICUBIC)
+              for _ in range(2)]
+
+    def collage(lid, views):
+        image = Image.new("RGB", (262, 128), "white")
+        for i, view in enumerate(views):
+            image.paste(view, (i * 134, 0))
+        folder = tmp_path / str(lid)
+        folder.mkdir()
+        name = f"{lid:016x}.jpg"
+        image.save(folder / name, quality=88 if lid == a else 74)
+        conn.execute("UPDATE listings SET photos=? WHERE id=?", (json.dumps([f"/photos/{lid}/{name}"]), lid))
+
+    collage(a, frames)
+    assert offer_scan.run(conn)["linked"] == 0
+    assert c not in offers.groups(conn)
+    collage(c, frames[::-1])
+    fields = "id,price,phones,description,photos,is_active"
+    before = conn.execute(f"SELECT {fields} FROM listings ORDER BY id").fetchall()
+    assert offer_scan.run(conn)["linked"] == 1
+    assert set(offers.groups(conn)) == {a, b, c}
+    result = search.search(conn, search.Query(), int(time.time()), False, group_offers=True)
+    assert result["total"] == 1 and result["offer_total"] == 3
+    assert {row["id"] for row in result["items"][0]["offer_group"]["offers"]} == {a, b, c}
+    assert conn.execute(f"SELECT {fields} FROM listings ORDER BY id").fetchall() == before
+
+    d = listing(conn, "79000000004", house="55к8", floor=17, media=(), price=3900000)
+    conn.execute("UPDATE listings SET area=23 WHERE id=?", (d,))
+    collage(d, frames)
+    result = offer_scan.run(conn)
+    assert result["linked"] == 0 and result["queued"] > 0
+    assert d not in offers.groups(conn) and set(offers.groups(conn)) == {a, b, c}
+    assert any(item["kind"] == offers.AMBIGUOUS_KIND for item in dupreview.pairs(conn, "offers")["pairs"])
+
+
+def test_shared_floorplan_does_not_count_as_two_interior_frames(monkeypatch, tmp_path):
+    from PIL import Image, ImageDraw
+    from app import offer_photos
+
+    monkeypatch.setattr(config, "PHOTOS_DIR", str(tmp_path))
+    plan = Image.new("RGB", (320, 300), "white")
+    drawing = ImageDraw.Draw(plan)
+    drawing.rectangle((108, 32, 203, 265), outline="black", width=3)
+    drawing.line((108, 116, 203, 116), fill="black", width=2)
+    drawing.line((132, 116, 132, 265), fill="black", width=2)
+    folder = tmp_path / "1"
+    folder.mkdir()
+    plan.save(folder / "0000000000000001.jpg")
+    assert not offer_photos.frames(["/photos/1/0000000000000001.jpg"])
+
+
+def test_deepseek_at_80_percent_adds_offer_with_partial_address_to_group(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(dup_learning, "REQUIRED", 1)
+    conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
+        VALUES (?,?,'agent',?,1,7)""", ((100 + i, 200 + i, label) for i, label in enumerate(dup_learning.LABELS)))
+    a = listing(conn, "79000000001", house="55к8", floor=7)
+    b = listing(conn, "79000000002", house="55к8", floor=7)
+    c = listing(conn, "79000000003", house="55", floor=None, media=(), price=6900000)
+    conn.execute("UPDATE listings SET area=52,floors=NULL WHERE id=?", (c,))
+    assert set(offers.groups(conn)) == {a, b}  # группа уже найдена прежней проверкой по фото
+    pid = conn.execute("INSERT INTO dup_pairs(a,b,kind,why,created_at) VALUES (?,?,'offer_review',?,1)",
+                       (b, c, '["Совпал кадр интерьера"]')).lastrowid
+
+    def model(system, payload, max_tokens):
+        assert json.loads(payload)["признаки из каталога"] == ["Совпал кадр интерьера"]
+        return {"object": "same", "agent": "different", "confidence": .80, "change": "price_only"}
+
+    monkeypatch.setattr(llm, "ask_json", model)
+    assert dupreview.auto_review(conn, learned=True, offer_queue=False) == {}
+    assert dupreview.auto_review(conn, learned=True, offer_queue=True)["applied"] == 1
+    assert set(offers.groups(conn)) == {a, b, c}
+    assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (pid,)).fetchone()[0] == "market"
+    assert not conn.execute("SELECT 1 FROM dup_pairs WHERE a=? AND b=?", (a, c)).fetchone()
+
+
+def test_offer_disputes_have_separate_manual_queue(conn):
+    a, b, c = (listing(conn, f"790000000{i}", media=()) for i in range(1, 4))
+    normal = conn.execute("INSERT INTO dup_pairs(a,b,kind,created_at) VALUES (?,?,'agent',1)", (a, b)).lastrowid
+    offer = conn.execute("INSERT INTO dup_pairs(a,b,kind,created_at) VALUES (?,?,'offer_review',1)", (b, c)).lastrowid
+    assert [p["id"] for p in dupreview.pairs(conn, "manual")["pairs"]] == [normal]
+    queue = dupreview.pairs(conn, "offers")
+    assert queue["counts"]["manual"] == queue["counts"]["offers"] == 1
+    assert [p["id"] for p in queue["pairs"]] == [offer]
 
 
 def test_explicit_links_and_rejections_prevent_false_chains(conn):

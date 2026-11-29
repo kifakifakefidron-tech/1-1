@@ -215,6 +215,14 @@ def tick(conn) -> dict:
         conn.rollback()
         log.exception("перепроверка похожих предложений не прошла")
     try:
+        from . import offer_scan
+
+        if offer_identity := offer_scan.run(conn):
+            stats["offer_identity"] = offer_identity
+    except Exception:  # noqa: BLE001
+        conn.rollback()
+        log.exception("поиск предложений разных агентов не прошёл")
+    try:
         exact = dupreview.resolve_exact_repeats(conn)
         if exact["merged"]:
             stats["exact_repeats"] = exact
@@ -222,11 +230,17 @@ def tick(conn) -> dict:
         conn.rollback()
         log.exception("авторазбор точных повторов не прошёл")
     try:
-        if ai_duplicates := dupreview.auto_review(conn, learned=True):
+        if ai_duplicates := dupreview.auto_review(conn, learned=True, offer_queue=False):
             stats["dup_ai"] = ai_duplicates
     except Exception:  # noqa: BLE001
         conn.rollback()
         log.exception("авторазбор повторов не прошёл")
+    try:
+        if ai_offers := dupreview.auto_review(conn, limit=8, budget_s=8, learned=True, offer_queue=True):
+            stats["offer_ai"] = ai_offers
+    except Exception:  # noqa: BLE001
+        conn.rollback()
+        log.exception("авторазбор предложений разных агентов не прошёл")
     try:
         if price_updates := dupreview.auto_price_review(conn):
             stats["dup_ai_price"] = price_updates
