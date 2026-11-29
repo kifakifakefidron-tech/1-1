@@ -201,7 +201,7 @@ def test_matching_checked_copy_is_applied_after_an_older_protection_hold(conn, m
     assert [tuple(row) for row in conn.execute("SELECT is_active,admin_fixed FROM listings ORDER BY id")] == [(1, 1), (1, 0)]
 
 
-def test_exact_repeats_preserve_later_review_and_leave_edited_card_open(conn, monkeypatch):
+def test_exact_repeats_leave_edited_card_to_deepseek_and_keep_it_for_undo(conn, monkeypatch):
     first, second = (card(conn, "Домбайская", "59") for _ in range(2))
     conn.execute("UPDATE listings SET admin_fixed=1 WHERE id=?", (first,))
     conn.execute("UPDATE listings SET first_seen=40,last_seen=40 WHERE id=?", (second,))
@@ -218,8 +218,11 @@ def test_exact_repeats_preserve_later_review_and_leave_edited_card_open(conn, mo
     monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
         "object": "same", "agent": "same", "confidence": 0.98,
     })
-    assert dupreview.auto_review(conn, learned=True)["manual"] == 1
-    assert "ручной проверке" in dupreview.pairs(conn)["pairs"][0]["ai"]["manual_reason"]
+    assert dupreview.auto_review(conn, learned=True)["applied"] == 1
+    assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (edited_id,)).fetchone()[0] == "repeat"
+    assert tuple(conn.execute("SELECT is_active,merged_into,admin_fields FROM listings WHERE id=?", (reviewed,)).fetchone()) == (
+        0, copy, '{"floor":5}',
+    )
 
     conn.execute("UPDATE listings SET district=?,admin_fixed=1 WHERE id=?", ("Новый район", second))
     assert dupreview.undo_card_merge(conn, second, merged_id, 7)["ok"]
@@ -398,6 +401,53 @@ def test_confident_cached_pair_skips_manual_queue_even_during_api_pause(conn, mo
     after = dupreview.pairs(conn)
     assert [item["id"] for item in after["pairs"]] == [human, low]
     assert after["ai_waiting"] == 0 and after["counts"]["open"] == 2 and after["ai_auto"] == 1
+
+
+def test_ready_deepseek_decisions_are_applied_as_saved_and_join_offer_groups(conn, monkeypatch):
+    from app import offer_scan
+
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    a, b, c = (card(conn, "Домбайская", str(house)) for house in (5, 7, 9))
+    conn.execute("UPDATE listings SET floor=9,phones=? WHERE id=?", ('["+79000000002"]', b))
+    conn.execute("UPDATE listings SET floor=12,phones=? WHERE id=?", ('["+79000000003"]', c))
+    market = pair(conn, a, b, returned=20, user_id=7)
+    linked = pair(conn, b, c)
+    older, fresh = aviator(conn, 5_000_000, 10), aviator(conn, 4_700_000, 20)
+    conn.execute("UPDATE listings SET floor=8,price_doubt=1,last_seen=50 WHERE id=?", (older,))
+    repeat = pair(conn, older, fresh)
+    left, right = (card(conn, "Маяковского", "59") for _ in range(2))
+    different = pair(conn, left, right)
+    low = pair(conn, card(conn, "Дальняя", "92"), card(conn, "Дальняя", "93"))
+
+    responses = iter((
+        {"verdict": "market", "confidence": 0.95, "question": "Уточните этаж."},
+        {"verdict": "linked", "confidence": 0.75},
+        {"verdict": "repeat", "confidence": 0.95, "change": "price_only"},
+        {"verdict": "diff", "confidence": 0.97},
+        {"verdict": "diff", "confidence": 0.74},
+    ))
+    monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: next(responses))
+    expected = dict(zip((market, linked, repeat, different, low), ("market", "linked", "repeat", "diff", "open")))
+    for pid in expected:
+        ai = dupreview.ask_ai(conn, pid)["ai"]
+        ai.update(applied=False, background_review_version=3, manual_reason="Есть расхождение в характеристиках квартиры.")
+        conn.execute("UPDATE dup_pairs SET ai=?,learning_slot=2 WHERE id=?", (json.dumps(ai), pid))
+    assert not dupreview.pairs(conn, limit=0, current=market)["current_manual"]
+    assert dupreview.pairs(conn, limit=0, current=low)["current_manual"]
+    assert not dupreview.apply_verified_offer(conn, a, b, ["Номер квартиры"], 10)
+    rows = conn.execute("SELECT * FROM listings WHERE id IN (?,?) ORDER BY id", (b, c)).fetchall()
+    assert offer_scan._save(conn, *rows, "Фотографии", False) is None
+    assert dupreview.resolve_exact_repeats(conn, limit=-1, budget_s=None)["merged"] == 0
+    assert dupreview.auto_review(conn, learned=True, cached_only=True)["applied"] == 4
+    assert dict(conn.execute("SELECT id,status FROM dup_pairs")) == expected
+    assert set(r["id"] for r in offers.groups(conn)[c]) == {a, b, c}
+    conn.execute("UPDATE listings SET floor=16 WHERE id=?", (c,))
+    dupreview.recheck_changed(conn)
+    assert set(r["id"] for r in offers.groups(conn)[a]) == {a, b, c}
+    assert tuple(conn.execute("SELECT status,kind,keep_id FROM dup_pairs WHERE id=?", (repeat,)).fetchone()) == (
+        "repeat", "auto_price_revision", fresh,
+    )
+    assert dupreview.pairs(conn, limit=0)["ai_auto"] == 4
 
 
 def aviator(conn, price, ts, *, text_edit=None):

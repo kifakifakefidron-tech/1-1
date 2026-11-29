@@ -213,7 +213,8 @@
     const verdict = AI_LABELS[p.ai?.verdict];
     if (verdict) {
       const kept = p.ai.verdict === "repeat" && p.ai.keep_id;
-      const confidence = p.ai.confidence == null ? "" : `<small class="dp-ai-confidence">Уверенность модели ${percent(p.ai.confidence)}</small>`;
+      const confidence = p.ai.confidence == null || p.ai.verdict === "unsure" ? "" :
+        `<small class="dp-ai-confidence">Уверенность модели ${percent(p.ai.confidence)}</small>`;
       const reason = p.ai.manual_reason || (p.manual_override ? "Пара возвращена на ручную проверку."
         : p.learning_slot === 2 && p.ai.applied === false ? "Эта пара оставлена для ручной проверки."
           : "Пара ждёт фоновой проверки.");
@@ -227,6 +228,9 @@
     }
     if (!data.ai_enabled) return "<p class=\"note\">DeepSeek не подключён.</p>";
     const error = aiErrors.get(p.id);
+    if (p.manual_override && !error && !aiInFlight.has(p.id)) {
+      return `<button type="button" class="chip dp-askai" data-ai="${p.id}">Проверить DeepSeek</button>`;
+    }
     return `<div class="dp-ai">${ic("sparkle")}<div class="dp-ai-copy"><span>${error ? esc(error) : "DeepSeek сравнивает карточки…"}</span>
       ${error ? `<button type="button" class="chip dp-askai" data-ai="${p.id}">Повторить запрос</button>` : ""}</div></div>`;
   }
@@ -270,7 +274,7 @@
 
   async function requestAI(p, { retry = false, reply = null } = {}) {
     if (!p || !comparing() || !data.ai_enabled || (!reply && p.ai) || aiInFlight.has(p.id)
-        || (aiErrors.has(p.id) && !retry && !reply)) return;
+        || ((p.manual_override || aiErrors.has(p.id)) && !retry && !reply)) return;
     aiInFlight.add(p.id);
     aiErrors.delete(p.id);
     const current = () => comparing() && pairs[0]?.id === p.id;
@@ -520,13 +524,16 @@
 
   async function refreshCounters() {
     const previous = data;
+    const current = comparing() ? pairs[0]?.id : null;
+    const query = new URLSearchParams({ view: "summary", status: tab === "open" ? "manual" : tab });
+    if (current) query.set("current", current);
     refreshingCounters = true;
-    const result = await call("/api/admin/dups?view=summary");
+    const result = await call(`/api/admin/dups?${query}`);
     refreshingCounters = false;
     if (!result.ok || !result.data.counts || data !== previous || busy || loading) return;
     const hadPairs = comparing() ? queueCount() : 0;
     data = { ...result.data, pairs };
-    if (comparing() && !pairs.length && queueCount() > hadPairs) return load();
+    if (comparing() && (result.data.current_manual === false || (!pairs.length && queueCount() > hadPairs))) return load();
     renderCounters();
   }
 

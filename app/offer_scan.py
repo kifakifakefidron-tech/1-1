@@ -90,8 +90,10 @@ def _save(conn, row, other, evidence, ambiguous):
     from . import dupreview
 
     a, b = sorted((row["id"], other["id"]))
-    existing = conn.execute("SELECT * FROM dup_pairs WHERE a=? AND b=?", (a, b)).fetchone()
-    if existing and (existing["user_id"] or existing["status"] in ("same", "repeat", "split", "linked")
+    existing = conn.execute(f"SELECT *, {offers.TRUSTED_AI_SQL} AS trusted FROM dup_pairs WHERE a=? AND b=?",
+                            (a, b)).fetchone()
+    if existing and (existing["user_id"] or existing["trusted"] or existing["status"] in ("same", "repeat", "split", "linked")
+                     or existing["status"] == "open" and dupreview._model_hold(dupreview._read_ai(existing["ai"])) is None
                      or existing["kind"] == offers.VERIFIED_KIND and existing["status"] == "market"):
         return None
     cards = [dupreview._card(conn, lid) for lid in (a, b)]
@@ -124,10 +126,11 @@ def _save(conn, row, other, evidence, ambiguous):
             return "linked"
         reasons.append("Связь требует сверки с уже собранной группой")
         kind = offers.AMBIGUOUS_KIND
-    conn.execute("""INSERT INTO dup_pairs(a,b,kind,score,why,created_at)
+    conn.execute(f"""INSERT INTO dup_pairs AS p(a,b,kind,score,why,created_at)
         VALUES (?,?,?,?,?,?) ON CONFLICT(a,b) DO UPDATE SET kind=excluded.kind,score=excluded.score,why=excluded.why,
             status='open',ai=NULL,learning_slot=NULL,decided_at=NULL
-        WHERE COALESCE(dup_pairs.user_id,0)=0 AND dup_pairs.status IN ('open','diff','gone','market','unconfirmed')""",
+        WHERE COALESCE(p.user_id,0)=0 AND p.status IN ('open','diff','gone','market','unconfirmed')
+          AND NOT ({offers.TRUSTED_AI_SQL}) AND NOT (p.status='open' AND ({dupreview._CACHED_DECISION}))""",
         (a, b, kind, score, json.dumps(reasons, ensure_ascii=False), now))
     return "queued"
 

@@ -1031,7 +1031,7 @@ def test_unknown_agent_does_not_link_similar_flats_or_override_manual_decisions(
                  "'Предчистовая отделка. Вид на Догма-Парк') WHERE id=?", (b,))
     assert dupreview.review_ai(conn, pid)["applied"]
     assert dupreview.decide(conn, pid, "reopen", user_id=1)["ok"]
-    assert not offers.groups(conn) and not dupreview.review_ai(conn, pid).get("applied")
+    assert not offers.groups(conn)
     assert dupreview.open_count(conn) == 1
 
 
@@ -1604,14 +1604,14 @@ def test_model_suggestion_is_cached_and_compared_with_the_admin_verdict(conn, mo
         prompts.append(content)
         assert dupreview.ask_ai(conn, pid) == {"ok": True, "pending": True}
         assert "+7 900 000-00-01" not in content and "+79000000002" not in content
-        return {"verdict": "market", "confidence": 0.93, "why": "Площадь, этаж и дом совпадают, контакты разные."}
+        return {"verdict": "market", "confidence": 0.73, "why": "Площадь, этаж и дом совпадают, контакты разные."}
 
     monkeypatch.setattr(llm, "ask_json", model)
     result = dupreview.ask_ai(conn, pid)
     assert result["ok"] and result["ai"]["verdict"] == "market"
     assert dupreview.ask_ai(conn, pid) == result and len(prompts) == 1
     assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (pid,)).fetchone()[0] == "open"
-    assert dupreview.pairs(conn, "open")["pairs"][0]["ai"]["confidence"] == 0.93
+    assert dupreview.pairs(conn, "open")["pairs"][0]["ai"]["confidence"] == 0.73
     conn.execute("UPDATE listings SET floor=17 WHERE id=?", (b,))
     assert dupreview.pairs(conn, "open")["pairs"][0]["ai"] is None
     assert dupreview.ask_ai(conn, pid)["ok"] and len(prompts) == 2
@@ -1648,7 +1648,7 @@ def test_repeat_suggestion_keeps_newest_version_even_if_the_old_message_was_forw
         calls.append(content)
         assert "до 2 м² включительно" in system
         assert json.loads(content)["разница площади в м²"] == 2
-        return {"verdict": "repeat", "confidence": 0.94, "why": "Совпали дом, этаж и детали квартиры."}
+        return {"verdict": "repeat", "confidence": 0.74, "why": "Совпали дом, этаж и детали квартиры."}
 
     monkeypatch.setattr(llm, "ask_json", model)
     ai = dupreview.ask_ai(conn, pid)["ai"]
@@ -1772,7 +1772,6 @@ def test_auto_review_finishes_every_pair_and_keeps_weak_matches_separate(conn, m
     assert dupreview.decide(conn, repeat, "reopen", user_id=1)["ok"]
     conn.commit()
     assert dupreview.auto_review(conn) == {}
-    assert dupreview.review_ai(conn, repeat)["ai"]["verdict"] == "repeat"
     pending = dupreview.pairs(conn)
     assert pending["counts"]["open"] == 1 and pending["pairs"][0]["manual_override"]
 

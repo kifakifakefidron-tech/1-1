@@ -16,6 +16,7 @@ from .textnorm import words
 CHAT_PHOTO = re.compile(r"/photos/\d+/([a-f0-9]{16})\.[a-z0-9]+$")
 LINK_STATUSES = ("market", "repeat", "linked")
 LINK_TYPES = str(LINK_STATUSES)
+TRUSTED_AI_SQL = "CASE WHEN json_valid(ai) THEN json_extract(ai,'$.trusted') IS 1 ELSE 0 END"
 VERIFIED_KIND = "offer_identity"
 AMBIGUOUS_KIND = "offer_ambiguous"
 REVIEW_KINDS = ("offer_review", "offer_peer", VERIFIED_KIND, AMBIGUOUS_KIND)
@@ -427,7 +428,7 @@ def first_publication(rows, archived: dict) -> tuple[int, int, int]:
 
 
 def _build_groups(conn: sqlite3.Connection):
-    """Подтверждённая связь переносится через участника при совместимых известных данных."""
+    """Собирает группы по решениям и совпадениям в каталоге."""
     from .dup_learning import CONFIDENCE
 
     stored = conn.execute(f"""
@@ -435,14 +436,17 @@ def _build_groups(conn: sqlite3.Connection):
             CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied') END END AS ai_applied,
             kind, CASE WHEN json_valid(ai) THEN
                 CASE WHEN json_type(ai,'$.confidence') IN ('real','integer')
-                    THEN json_extract(ai,'$.confidence') END END AS confidence
+                    THEN json_extract(ai,'$.confidence') END END AS confidence,
+            {TRUSTED_AI_SQL} AS trusted
         FROM dup_pairs WHERE (status IN {LINK_TYPES} OR status IN ('diff','split'))
         AND NOT (status = 'market' AND kind = 'offer_photo' AND COALESCE(user_id,0)=0
                  AND COALESCE(CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied') END,0)=0)""").fetchall()
     decisions = {(a, b): status for a, b, status, *_ in stored}
     manual_links = {(a, b) for a, b, status, user_id, *_ in stored if status == "market" and (user_id or 0) > 0}
+    trusted_links = {(a, b) for a, b, status, _, applied, _, _, trusted in stored
+                     if status in ("market", "linked") and applied and trusted}
     verified_links = manual_links | {
-        (a, b) for a, b, status, _, applied, kind, confidence in stored
+        (a, b) for a, b, status, _, applied, kind, confidence, _ in stored
         if status in ("market", "linked") and (kind == VERIFIED_KIND or (applied and CONFIDENCE <= (confidence or 0) <= 1))
     }
     aliases = dict(conn.execute("SELECT id, merged_into FROM listings WHERE hidden_reason=? AND merged_into IS NOT NULL",
@@ -465,8 +469,9 @@ def _build_groups(conn: sqlite3.Connection):
              AND CASE WHEN json_valid(l.photos) THEN json_array_length(l.photos) >= 1 ELSE 0 END)
             OR l.id IN (SELECT a FROM dup_pairs WHERE status IN {LINK_TYPES}
                         UNION SELECT b FROM dup_pairs WHERE status IN {LINK_TYPES}))""")}
-    for a, b, status, user_id, ai_applied, kind, _ in stored:
+    for a, b, status, user_id, ai_applied, kind, _, _ in stored:
         if (status in ("market", "linked") and not user_id and (ai_applied or kind == VERIFIED_KIND)
+                and (a, b) not in trusted_links
                 and a in rows and b in rows and identity_conflict(rows[a], rows[b], allow_partial=(a, b) in verified_links)):
             decisions[a, b] = "diff"
             verified_links.discard((a, b))
@@ -481,9 +486,13 @@ def _build_groups(conn: sqlite3.Connection):
                     manual_links.add(pair)
                 if (a, b) in verified_links:
                     verified_links.add(pair)
+                if (a, b) in trusted_links:
+                    trusted_links.add(pair)
     approved = sorted(((a, b) for (a, b), status in decisions.items() if status in LINK_STATUSES
-                       and a in rows and b in rows and rows[a]["deal"] == rows[b]["deal"]),
-                      key=lambda pair: (decisions[pair] == "linked", decisions[pair] != "repeat", pair not in manual_links, pair))
+                       and a in rows and b in rows
+                       and ((a, b) in trusted_links or rows[a]["deal"] == rows[b]["deal"])),
+                      key=lambda pair: (pair in trusted_links, decisions[pair] == "linked",
+                                        decisions[pair] != "repeat", pair not in manual_links, pair))
     confirmed_roots = _connected_ids(pair for pair in approved if pair in manual_links)
     pairs = set(approved)
     buckets = defaultdict(list)
@@ -541,7 +550,7 @@ def _build_groups(conn: sqlite3.Connection):
         status = decisions.get((a, b))
         confirmed = (a, b) in verified_links or (
             status != "linked" and (status in ("repeat", "market") or left in manual_groups or right in manual_groups))
-        if left != right and all(consistent(i, j, confirmed) for i in left for j in right):
+        if left != right and ((a, b) in trusted_links or all(consistent(i, j, confirmed) for i in left for j in right)):
             group = tuple(sorted(left + right))
             linked.update(dict.fromkeys(group, group))
             if confirmed:

@@ -3403,12 +3403,15 @@ def api_admin_dups(request: Request, body: dict | None = None):
         off = 0
     skip = [int(value) for value in q.get("skip", "").split(",")[:150] if value.isascii() and value.isdigit() and len(value) <= 18]
     view = q.get("view")
+    current = q.get("current", "")
+    current = (int(current) if view == "summary" and status in ("open", "manual", "offers", "price")
+               and current.isascii() and current.isdigit() and len(current) <= 18 else None)
     limit = 30
     if view == "summary":
         limit = 0
     elif view == "pair" and status in ("open", "manual", "offers", "price"):
         limit = 1
-    return JSONResponse(dupreview.pairs(conn, status, limit, off, skip, reviewer_id=user["id"]))
+    return JSONResponse(dupreview.pairs(conn, status, limit, off, skip, reviewer_id=user["id"], current=current))
 
 
 def api_admin_recheck(request: Request, body: dict | None = None):

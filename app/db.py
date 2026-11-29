@@ -573,13 +573,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
                          INSERT INTO dup_changed(listing_id) VALUES (NEW.id)
                              ON CONFLICT(listing_id) DO UPDATE SET revision=revision+1;
                      END""")
-    conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_dup_review_evidence_v1
+    conn.execute(f"""CREATE TRIGGER IF NOT EXISTS trg_dup_review_evidence_v2
                      AFTER UPDATE OF {','.join(evidence_columns)} ON listings WHEN {changes}
                      BEGIN
                          UPDATE dup_pairs SET status='open',ai=NULL,decided_at=NULL
                              WHERE (a=NEW.id OR b=NEW.id) AND status IN ('linked','unconfirmed')
-                               AND COALESCE(user_id,0)=0;
+                               AND COALESCE(user_id,0)=0
+                               AND NOT CASE WHEN json_valid(ai) THEN json_extract(ai,'$.trusted') IS 1 ELSE 0 END;
                      END""")
+    conn.execute("DROP TRIGGER IF EXISTS trg_dup_review_evidence_v1")
     conn.execute("DROP TRIGGER IF EXISTS trg_dup_link_evidence_v1")
     # У быстрого репоста отправитель может появиться только в истории сообщений.
     conn.execute("""CREATE TRIGGER IF NOT EXISTS trg_dup_unconfirmed_sender_v1

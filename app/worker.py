@@ -325,32 +325,31 @@ def tick(conn) -> dict:
     return stats
 
 
-def _review_loop(stop: threading.Event) -> None:
-    """Проверка новых спорных пар между циклами загрузки объявлений."""
+def _review_loop(stop: threading.Event, offer_queue=None, *, cached_only=False) -> None:
+    """Готовые решения применяются независимо от запросов к DeepSeek."""
     from . import dupreview
 
     conn = None
     newest_first = True
+    name = "готовые решения" if cached_only else "предложения агентов" if offer_queue else "повторы"
     try:
         while not stop.is_set():
             worked = False
-            for offer_queue, name in ((False, "повторы"), (True, "предложения агентов")):
-                if stop.is_set():
-                    break
-                try:
-                    if conn is None:
-                        conn = db.connect()
-                    stats = dupreview.auto_review(conn, limit=8, budget_s=8, learned=True,
-                                                  offer_queue=offer_queue, newest_first=newest_first)
-                    if any(stats.values()):
-                        log.info("DeepSeek · %s · %s", name, stats)
-                    worked |= bool(stats.get("applied") or stats.get("manual"))
-                except Exception:  # noqa: BLE001
-                    if conn is not None:
-                        conn.rollback()
-                    log.exception("Авторазбор DeepSeek не прошёл (%s)", name)
+            try:
+                if conn is None:
+                    conn = db.connect()
+                stats = dupreview.auto_review(conn, limit=48 if cached_only else 12, budget_s=8, learned=True,
+                                              offer_queue=offer_queue, newest_first=newest_first,
+                                              cached_only=cached_only, fresh_only=not cached_only)
+                if any(stats.values()):
+                    log.info("DeepSeek · %s · %s", name, stats)
+                worked = bool(stats.get("applied") or stats.get("manual"))
+            except Exception:  # noqa: BLE001
+                if conn is not None:
+                    conn.rollback()
+                log.exception("Авторазбор DeepSeek не прошёл (%s)", name)
             newest_first = not newest_first
-            stop.wait(1 if worked else 3)
+            stop.wait(0.3 if worked else 2)
     finally:
         if conn is not None:
             conn.close()
@@ -376,7 +375,10 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             log.exception("исправление базы не удалось")
     if llm.available():
-        threading.Thread(target=_review_loop, args=(threading.Event(),), name="duplicate-review", daemon=True).start()
+        stop_reviews = threading.Event()
+        for queue, cached in ((None, True), (False, False), (True, False)):
+            threading.Thread(target=_review_loop, args=(stop_reviews, queue), kwargs={"cached_only": cached},
+                             daemon=True).start()
     while True:
         started = time.time()
         stats: dict = {}
