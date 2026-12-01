@@ -164,6 +164,23 @@ def test_background_keeps_both_agents_even_when_model_says_merge(conn, monkeypat
     assert conn.execute("SELECT COUNT(*) FROM listings WHERE is_active=1").fetchone()[0] == 2
 
 
+def test_ai_queue_does_not_reserve_a_pair_closed_after_candidate_selection(conn, monkeypatch):
+    a = _listing(conn, "+79181234561")
+    b = _listing(conn, "+79181234562")
+    pid = _decision(conn, a, b)
+    original = dupreview._write_review
+
+    def close_before_reservation(connection, operation, **kwargs):
+        with connection:
+            connection.execute("UPDATE dup_pairs SET status='diff',user_id=5 WHERE id=?", (pid,))
+        return original(connection, operation, **kwargs)
+
+    monkeypatch.setattr(dupreview, "_write_review", close_before_reservation)
+    assert dupreview._learned_review_ids(conn, 20) == []
+    row = conn.execute("SELECT status,learning_slot FROM dup_pairs WHERE id=?", (pid,)).fetchone()
+    assert tuple(row) == ("diff", None)
+
+
 def test_protected_versions_keep_source_and_show_the_latest_publication(conn, monkeypatch):
     older = _listing(conn, "+79181234561", price=7000000, ts=NOW-240)
     latest = _listing(conn, "+79181234561", price=6800000, ts=NOW-120)

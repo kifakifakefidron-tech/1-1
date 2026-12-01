@@ -200,14 +200,6 @@ def tick(conn) -> dict:
         conn.rollback()
         log.exception("перепроверка похожих предложений не прошла")
     try:
-        from . import offer_scan
-
-        if offer_identity := offer_scan.run(conn):
-            stats["offer_identity"] = offer_identity
-    except Exception:  # noqa: BLE001
-        conn.rollback()
-        log.exception("поиск предложений разных агентов не прошёл")
-    try:
         exact = dupreview.resolve_exact_repeats(conn)
         if exact["merged"]:
             stats["exact_repeats"] = exact
@@ -368,6 +360,15 @@ def _review_history(conn) -> bool:
     return bool(result and result["checked"])
 
 
+def _scan_offer_candidates(conn) -> bool:
+    from . import offer_scan
+
+    result = offer_scan.run(conn)
+    if result:
+        log.info("Сверка предложений с каталогом: %s", result)
+    return bool(result)
+
+
 def _pipeline_loop(stop, task, interval: float, *, busy_delay: float | None = None):
     conn = None
     try:
@@ -447,6 +448,8 @@ def main() -> None:
                      name="collect", daemon=True).start()
     threading.Thread(target=_pipeline_loop, args=(stop, _parse_messages, 2),
                      kwargs={"busy_delay": 0.15}, name="parse", daemon=True).start()
+    threading.Thread(target=_pipeline_loop, args=(stop, _scan_offer_candidates, 20),
+                     name="offer-candidates", daemon=True).start()
     if config.WAPPI_ENABLED:
         threading.Thread(target=_pipeline_loop, args=(stop, _attach_photos, 15),
                          name="photos", daemon=True).start()

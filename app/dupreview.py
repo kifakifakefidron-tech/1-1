@@ -2905,7 +2905,7 @@ def _learned_review_ids(conn: sqlite3.Connection, limit: int, *, cached_only=Fal
     """Выбирает готовые решения перед парами, для которых нужен запрос."""
     queue = "1" if offer_queue is None else _OFFER_QUEUE if offer_queue else f"NOT ({_OFFER_QUEUE})"
     source = _CACHED_DECISION if cached_only else f"NOT ({_CACHED_DECISION})" if fresh_only else "1"
-    select = f"""SELECT p.id FROM dup_pairs p JOIN listings a ON a.id=p.a
+    select = f"""SELECT p.id,p.ai,p.learning_slot FROM dup_pairs p JOIN listings a ON a.id=p.a
             JOIN listings b ON b.id=p.b WHERE p.status='open' AND a.is_active=1 AND b.is_active=1 AND {_PRICE_OK}
              AND {_BACKGROUND_PENDING}
              AND ({queue})
@@ -2920,14 +2920,18 @@ def _learned_review_ids(conn: sqlite3.Connection, limit: int, *, cached_only=Fal
     select += " AND p.id NOT IN (SELECT value FROM json_each(?))"
     order = "p.id DESC" if newest_first else "(p.learning_slot IS 1) DESC,p.id"
     db.flush(conn)
+    rows = conn.execute(select + f"""
+        ORDER BY CASE WHEN json_valid(p.ai) THEN COALESCE(({_CONFIDENT_HINT}),0) ELSE 0 END DESC,
+            {order} LIMIT ?""", (*params, covered, limit)).fetchall()
+    if not rows:
+        return []
 
     def reserve():
         conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute(select + f"""
-            ORDER BY CASE WHEN json_valid(p.ai) THEN COALESCE(({_CONFIDENT_HINT}),0) ELSE 0 END DESC,
-                {order} LIMIT ?""", (*params, covered, limit)).fetchall()
-        conn.executemany("UPDATE dup_pairs SET learning_slot=1 WHERE id=? AND learning_slot IS NOT 1", rows)
-        return [pid for (pid,) in rows]
+        return [pid for pid, ai, slot in rows if conn.execute("""
+            UPDATE dup_pairs SET learning_slot=1
+            WHERE id=? AND status='open' AND ai IS ? AND learning_slot IS ?
+            RETURNING id""", (pid, ai, slot)).fetchone()]
 
     return _write_review(conn, reserve, wait_for_db=False)
 
