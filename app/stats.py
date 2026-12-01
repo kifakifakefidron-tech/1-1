@@ -37,16 +37,24 @@ def pipeline(conn: sqlite3.Connection, now: int) -> dict:
     sources = {s: {"source": s, "received": 0, "done": 0, "rejected": 0, "errors": 0,
                    "matched": 0, "without_contact": 0, "waiting": 0, "oldest_minutes": 0}
                for s in ("wa", "tg", "max")}
-    for row in conn.execute("""SELECT source,COUNT(*) AS received,SUM(status='done') AS done,
-        SUM(status='skipped') AS rejected,SUM(status='error') AS errors,
-        COALESCE(SUM(published_objects),0) AS matched,COALESCE(SUM(no_contact_objects),0) AS without_contact
-        FROM messages WHERE ts>=? AND source IN ('wa','tg','max') GROUP BY source""", (now - 86400,)):
-        sources[row["source"]].update(dict(row))
+    skipped = {}
+    outcome = {"done": "done", "skipped": "rejected", "error": "errors"}
+    for source, status, kind, count, matched, without_contact in conn.execute("""
+        SELECT source,status,kind,COUNT(*),COALESCE(SUM(published_objects),0),COALESCE(SUM(no_contact_objects),0)
+        FROM messages INDEXED BY ix_messages_ts
+        WHERE ts>=? AND source IN ('wa','tg','max') GROUP BY source,status,kind""", (now - 86400,)):
+        totals = sources[source]
+        totals["received"] += count
+        totals["matched"] += matched
+        totals["without_contact"] += without_contact
+        if field := outcome.get(status):
+            totals[field] += count
+        if status == "skipped":
+            kind = kind or "other"
+            skipped[kind] = skipped.get(kind, 0) + count
     for source, waiting, oldest in conn.execute("""SELECT source,COUNT(*),MIN(ts)
-        FROM messages WHERE status='new' AND source IN ('wa','tg','max') GROUP BY source"""):
+        FROM messages INDEXED BY ix_messages_pending WHERE status='new' AND source IN ('wa','tg','max') GROUP BY source"""):
         sources[source].update(waiting=waiting, oldest_minutes=max(0, (now - oldest) // 60))
-    skipped = {kind or "other": n for kind, n in conn.execute("""SELECT kind,COUNT(*) FROM messages
-        WHERE ts>=? AND status='skipped' AND source IN ('wa','tg','max') GROUP BY kind""", (now - 86400,))}
     parser = json.loads(db.get_state(conn, "pipeline_parser") or "{}")
     collector = json.loads(db.get_state(conn, "pipeline_collector") or "{}")
     imports = {}

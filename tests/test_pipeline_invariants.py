@@ -115,6 +115,21 @@ def test_worker_reserves_a_turn_for_old_messages(conn, monkeypatch):
     assert order == recent[:4] + [oldest]
 
 
+def test_pipeline_counts_recent_outcomes_and_the_entire_pending_queue(conn):
+    for source, status, kind, ts in (
+        ("tg", "skipped", "nonlisting", NOW), ("max", "skipped", "nonlisting", NOW - 60),
+        ("max", "skipped", None, NOW - 60), ("wa", "skipped", None, NOW - 90000),
+        ("wa", "error", None, NOW - 120), ("wa", "new", None, NOW - 90000),
+    ):
+        mid = ingest.add_message(conn, source=source, text=AD, ts=ts)
+        conn.execute("UPDATE messages SET status=?,kind=? WHERE id=?", (status, kind, mid))
+    result = stats.pipeline(conn, NOW)
+    assert result["skipped"] == {"nonlisting": 2, "other": 1}
+    wa, tg, max_chat = result["sources"]
+    assert (wa["received"], wa["errors"], wa["rejected"], wa["waiting"], wa["oldest_minutes"]) == (1, 1, 0, 1, 1500)
+    assert (tg["rejected"], max_chat["rejected"]) == (1, 2)
+
+
 def test_empty_and_truncated_feed_keep_the_last_good_snapshot(conn):
     def snapshot(n):
         rows = [f'<offer id="{i}"><price>6200000</price><description>Новостройка</description></offer>' for i in range(n)]

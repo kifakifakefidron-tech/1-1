@@ -843,13 +843,14 @@ def process_pending(conn: sqlite3.Connection, limit: int = 200, use_llm: bool | 
     now = int(now or time.time())
     # Старше STALE_DAYS — объект всё равно сразу ушёл бы в архив; не тратим нейросеть
     expiry = now - config.STALE_DAYS * 86400
-    if conn.execute("SELECT 1 FROM messages WHERE status='new' AND ts<? LIMIT 1", (expiry,)).fetchone():
+    if conn.execute("SELECT 1 FROM messages INDEXED BY ix_messages_pending WHERE status='new' AND ts<? LIMIT 1",
+                    (expiry,)).fetchone():
         conn.execute("UPDATE messages SET status='skipped',kind='expired' WHERE status='new' AND ts<?", (expiry,))
         conn.commit()
     started = time.monotonic()
-    recent = [r["id"] for r in conn.execute(
-        "SELECT id FROM messages WHERE status='new' ORDER BY ts DESC, id DESC LIMIT ?", (limit,))]
-    old = [r["id"] for r in conn.execute("""SELECT id FROM messages WHERE status='new' AND ts<?
+    recent = [r["id"] for r in conn.execute("""SELECT id FROM messages INDEXED BY ix_messages_pending
+                            WHERE status='new' ORDER BY ts DESC, id DESC LIMIT ?""", (limit,))]
+    old = [r["id"] for r in conn.execute("""SELECT id FROM messages INDEXED BY ix_messages_pending WHERE status='new' AND ts<?
                             ORDER BY ts,id LIMIT ?""", (now - 900, limit // 5))] if catch_up else []
     old_ids = set(old)
     recent = [i for i in recent if i not in old_ids]

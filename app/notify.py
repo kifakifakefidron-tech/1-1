@@ -145,7 +145,8 @@ def check_health(conn: sqlite3.Connection, wappi_errors: dict[str, str], llm_fai
     if llm_failures >= 3:
         alert(conn, "deepseek", f"DeepSeek не отвечает ({llm_failures} ошибок за цикл) — разбираю правилами. "
                                 f"Проверьте баланс и ключ на platform.deepseek.com.")
-    oldest = conn.execute("SELECT ts FROM messages WHERE status='new' ORDER BY ts,id LIMIT 1").fetchone()
+    oldest = conn.execute("""SELECT ts FROM messages INDEXED BY ix_messages_pending
+                          WHERE status='new' ORDER BY ts,id LIMIT 1""").fetchone()
     minutes = max(0, (now - oldest[0]) // 60) if oldest else 0
     if minutes >= 30:
         alert(conn, "parse_delay", f"1+1: старейшее сообщение ждёт разбора {minutes} мин. Очередь видна в админке.")
