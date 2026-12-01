@@ -2,7 +2,7 @@ import json
 import sqlite3
 import time
 
-from app import config, db, dupreview, feed, ingest, llm, media, offers, properties, region, search, stats, wappi
+from app import config, db, dupreview, feed, ingest, llm, media, offers, properties, region, search, stats, wappi, worker
 
 
 AD = "2-к квартира 54 м², 8/24 этаж, ул. Домбайская 59. Цена 6 800 000 руб. Звонить +79181234567."
@@ -79,6 +79,20 @@ def test_unchanged_chat_catalog_does_not_start_a_write(conn):
     assert not conn.in_transaction
     region.save_chat(conn, "tg", "chat", "Объявления Краснодара", "https://example.test/chats/2")
     assert conn.execute("SELECT link FROM chats WHERE chat_id='chat'").fetchone()[0].endswith("/2")
+
+
+def test_pipeline_reports_completed_profiles_while_another_is_waiting(conn, monkeypatch):
+    monkeypatch.setattr(config, "WAPPI_PROFILES", ["wa:all", "tg:groups", "max:groups"])
+    monkeypatch.setattr(wappi, "errors", {"max:groups": "temporary"})
+    monkeypatch.setattr(wappi, "chat_errors", {"max:groups:one": "unavailable"})
+    monkeypatch.setattr(wappi, "poll_active_profile", lambda _, profile: 4 if profile == "wa:all" else 0)
+    assert worker._collect_messages(conn, "wa:all")
+    assert not worker._collect_messages(conn, "max:groups")
+    report = stats.pipeline(conn, NOW)
+    wa, tg, max_chat = report["sources"]
+    assert wa["last_poll"] > 0 and tg["last_poll"] == 0
+    assert max_chat["poll_errors"] == 1
+    assert (report["collector_errors"], report["unavailable_chats"]) == (1, 1)
 
 
 def test_scoped_caption_survives_queue_and_provider_id_collision(conn, monkeypatch):

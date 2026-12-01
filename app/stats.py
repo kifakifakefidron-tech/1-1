@@ -35,7 +35,8 @@ def day_start(now: int) -> int:
 def pipeline(conn: sqlite3.Connection, now: int) -> dict:
     """Задержка очереди и исход обработки входящих сообщений за сутки."""
     sources = {s: {"source": s, "received": 0, "done": 0, "rejected": 0, "errors": 0,
-                   "matched": 0, "without_contact": 0, "waiting": 0, "oldest_minutes": 0}
+                   "matched": 0, "without_contact": 0, "waiting": 0, "oldest_minutes": 0,
+                   "last_poll": 0, "poll_errors": 0}
                for s in ("wa", "tg", "max")}
     skipped = {}
     outcome = {"done": "done", "skipped": "rejected", "error": "errors"}
@@ -57,6 +58,15 @@ def pipeline(conn: sqlite3.Connection, now: int) -> dict:
         sources[source].update(waiting=waiting, oldest_minutes=max(0, (now - oldest) // 60))
     parser = json.loads(db.get_state(conn, "pipeline_parser") or "{}")
     collector = json.loads(db.get_state(conn, "pipeline_collector") or "{}")
+    reports = []
+    for profile in dict.fromkeys(config.WAPPI_PROFILES):
+        source = profile.partition(":")[0]
+        saved = db.get_state(conn, f"pipeline_collector:{profile}")
+        if source in sources and saved:
+            report = json.loads(saved)
+            reports.append(report)
+            sources[source]["last_poll"] = max(sources[source]["last_poll"], report["ts"])
+            sources[source]["poll_errors"] += bool(report.get("error"))
     imports = {}
     for title, prefix in (("YML", "feed:"), ("CSV", "appletv:")):
         issue = json.loads(db.get_state(conn, f"feed_snapshot_guard:{prefix}") or "{}")
@@ -69,9 +79,11 @@ def pipeline(conn: sqlite3.Connection, now: int) -> dict:
         "scanning": int(db.get_state(conn, offer_scan._CURSOR, "0")) < int(db.get_state(conn, offer_scan._HISTORY_END, "0")),
     }
     return {"sources": list(sources.values()), "skipped": skipped, "imports": imports,
-            "collector_at": collector.get("ts"), "parser_at": parser.get("ts"),
-            "unavailable_chats": collector.get("unavailable_chats", 0),
-            "collector_errors": len(collector.get("errors", {})), "history": history}
+            "collector_at": max((r["ts"] for r in reports), default=collector.get("ts")), "parser_at": parser.get("ts"),
+            "unavailable_chats": sum(r.get("unavailable_chats", 0) for r in reports) if reports
+                                else collector.get("unavailable_chats", 0),
+            "collector_errors": sum(bool(r.get("error")) for r in reports) if reports else len(collector.get("errors", {})),
+            "history": history}
 
 
 def collect(conn: sqlite3.Connection, now: int | None = None) -> dict:

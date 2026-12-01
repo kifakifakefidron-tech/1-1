@@ -499,19 +499,22 @@ def check_now(conn: sqlite3.Connection) -> dict:
         _check_lock.release()
 
 
+def poll_active_profile(conn: sqlite3.Connection, profile: str) -> int:
+    errors.pop(profile, None)
+    try:
+        return poll_profile(conn, profile)
+    except sqlite3.OperationalError as error:
+        code = getattr(error, "sqlite_errorcode", 0) & 0xff
+        if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+        conn.rollback()
+        errors[profile] = "SQLite занята, профиль повторится в следующем цикле."
+        log.warning("Сбор %s: SQLite занята, профиль повторится", profile.partition(":")[0])
+        return 0
+
+
 def poll_all(conn: sqlite3.Connection) -> int:
     errors.clear()
     if not config.WAPPI_PROFILES or not any(config.WAPPI_TOKENS.values()):
         return 0
-    added = 0
-    for profile in config.WAPPI_PROFILES:
-        try:
-            added += poll_profile(conn, profile)
-        except sqlite3.OperationalError as error:
-            code = getattr(error, "sqlite_errorcode", 0) & 0xff
-            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                raise
-            conn.rollback()
-            errors[profile] = "SQLite занята, профиль повторится в следующем цикле."
-            log.warning("Сбор %s: SQLite занята, опрашиваю следующий профиль", profile.partition(":")[0])
-    return added
+    return sum(poll_active_profile(conn, profile) for profile in config.WAPPI_PROFILES)

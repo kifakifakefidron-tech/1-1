@@ -103,9 +103,13 @@
         стало ${esc(Number(e.after).toLocaleString("ru-RU"))} ₽ (${e.why === "text" ? "цена из текста объявления" : "цена была в тысячах"})</li>`).join("")}</ul></details>` : "");
     if (o.pipeline) {
       const labels = { wa: "WhatsApp", tg: "Telegram", max: "MAX" };
+      const pollTime = (ts) => ts ? new Date(ts * 1000).toLocaleString("ru-RU", {
+        day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow"
+      }) : "—";
       const pending = o.pipeline.sources.map((s) => `<tr><th scope="row">${labels[s.source]}</th><td>${s.received}</td><td>${s.done}</td><td>${s.matched}</td>
         <td>${s.without_contact}</td><td>${s.rejected}</td><td>${s.errors}</td><td>${s.waiting}</td>
-        <td class="${s.oldest_minutes >= 30 ? "bad" : ""}">${s.waiting ? s.oldest_minutes + " мин" : "—"}</td></tr>`).join("");
+        <td class="${s.oldest_minutes >= 30 ? "bad" : ""}">${s.waiting ? s.oldest_minutes + " мин" : "—"}</td>
+        <td class="${s.poll_errors ? "bad" : ""}">${pollTime(s.last_poll)}${s.poll_errors ? " · ошибка" : ""}</td></tr>`).join("");
       const imports = Object.entries(o.pipeline.imports).map(([name, issue]) =>
         `<li>${esc(name)} · ${esc(issue.reason)} (${issue.incoming} из ${issue.previous}). Выдача сохранена.</li>`).join("");
       const reasons = { banned: "заблокированы", appletv: "из партнёрского каталога", expired: "устарели",
@@ -113,8 +117,9 @@
       const rejected = Object.entries(o.pipeline.skipped).map(([key, n]) => `${esc(reasons[key] || key)} · ${n}`).join(" / ");
       $("overview").insertAdjacentHTML("beforeend", `<details class="adm-p0" open><summary>Сбор и обработка за сутки</summary>
         <div style="overflow-x:auto"><table class="adm-bill-t"><thead><tr><th>Источник</th><th>Принято</th><th>Разобрано</th><th>Связано с карточками</th>
-        <th>Объектов без контакта</th><th>Пропущено</th><th>Ошибки</th><th>В очереди</th><th>Возраст очереди</th></tr></thead><tbody>${pending}</tbody></table></div>
-        <p>Сбор · ${day(o.pipeline.collector_at)} · Разбор · ${day(o.pipeline.parser_at)} · Недоступных чатов · ${o.pipeline.unavailable_chats}</p>
+        <th>Объектов без контакта</th><th>Пропущено</th><th>Ошибки</th><th>В очереди</th><th>Возраст очереди</th>
+        <th>Последний опрос, МСК</th></tr></thead><tbody>${pending}</tbody></table></div>
+        <p>Последний разбор · ${pollTime(o.pipeline.parser_at)} · Недоступных чатов · ${o.pipeline.unavailable_chats}</p>
         ${o.pipeline.collector_errors ? `<p>Профилей с ошибкой опроса · ${o.pipeline.collector_errors}</p>` : ""}
         ${o.pipeline.history?.scanning || o.pipeline.history?.waiting ? `<p>Сверка старого каталога идёт · ${o.pipeline.history.waiting} пар ждут DeepSeek</p>` : ""}
         ${rejected ? `<p>Причины пропуска · ${rejected}</p>` : ""}${imports ? `<ul>${imports}</ul>` : ""}</details>`);

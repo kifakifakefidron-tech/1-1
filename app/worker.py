@@ -277,9 +277,13 @@ def tick(conn) -> dict:
         stats["cleanup"] = ingest.cleanup_old(conn)
         db.set_state(conn, "cleanup_day", time.strftime("%Y-%m-%d"))
     stage = json.loads(db.get_state(conn, "pipeline_parser") or "{}")
-    collector = json.loads(db.get_state(conn, "pipeline_collector") or "{}")
-    # Ошибки провайдера живут в потоке сборщика, обработчик уведомлений читает последний завершённый проход.
-    notify.check_health(conn, collector.get("errors", {}), stage.get("failures", 0))
+    # Уведомления читают последнее завершение профиля, даже пока новый опрос ждёт ответа провайдера.
+    collector_errors = {}
+    for profile in config.WAPPI_PROFILES:
+        report = json.loads(db.get_state(conn, f"pipeline_collector:{profile}") or "{}")
+        if error := report.get("error"):
+            collector_errors[profile] = error
+    notify.check_health(conn, collector_errors, stage.get("failures", 0))
     lap("разовые задачи")
     notify.daily_summary(conn)
     try:
@@ -311,19 +315,17 @@ def tick(conn) -> dict:
     return stats
 
 
-def _collect_messages(conn) -> bool:
-    if config.WAPPI_ENABLED:
-        if wappi.refresh_chat_names(conn) is not None:
-            log.info("Другие города: %s", region.hide_foreign(conn))
-        added = wappi.poll_all(conn)
-    else:
-        wappi.poll_verify_only(conn)
-        added = 0
-    db.set_state(conn, "pipeline_collector", json.dumps({
-        "ts": int(time.time()), "added": added,
-        "errors": dict(wappi.errors), "unavailable_chats": len(wappi.chat_errors),
+def _collect_messages(conn, profile, refresh_chats=False) -> bool:
+    if refresh_chats and wappi.refresh_chat_names(conn) is not None:
+        log.info("Другие города: %s", region.hide_foreign(conn))
+    source = profile.partition(":")[0]
+    added = wappi.poll_active_profile(conn, profile)
+    unavailable = sum(key.startswith(f"{profile}:") for key in wappi.chat_errors.copy())
+    db.set_state(conn, f"pipeline_collector:{profile}", json.dumps({
+        "ts": int(time.time()), "added": added, "error": wappi.errors.get(profile),
+        "unavailable_chats": unavailable,
     }))
-    log.info("Сбор: сохранено %d сообщений, недоступных чатов %d", added, len(wappi.chat_errors))
+    log.info("Сбор %s: сохранено %d сообщений, недоступных чатов %d", source, added, unavailable)
     return bool(added)
 
 
@@ -369,7 +371,7 @@ def _scan_offer_candidates(conn) -> bool:
     return bool(result)
 
 
-def _pipeline_loop(stop, task, interval: float, *, busy_delay: float | None = None):
+def _pipeline_loop(stop, task, interval: float, *args, busy_delay: float | None = None):
     conn = None
     try:
         while not stop.is_set():
@@ -378,7 +380,7 @@ def _pipeline_loop(stop, task, interval: float, *, busy_delay: float | None = No
             try:
                 if conn is None:
                     conn = db.connect()
-                worked = task(conn)
+                worked = task(conn, *args)
                 db.flush(conn)
                 if worked and busy_delay is not None:
                     delay = busy_delay
@@ -444,8 +446,16 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             log.exception("исправление базы не удалось")
     stop = threading.Event()
-    threading.Thread(target=_pipeline_loop, args=(stop, _collect_messages, config.WAPPI_POLL_SECONDS),
-                     name="collect", daemon=True).start()
+    if config.WAPPI_ENABLED:
+        profiles = tuple(dict.fromkeys(config.WAPPI_PROFILES))
+        first_wa = next((p for p in profiles if p.startswith("wa:")), None)
+        for profile in profiles:
+            threading.Thread(target=_pipeline_loop,
+                             args=(stop, _collect_messages, config.WAPPI_POLL_SECONDS, profile, profile == first_wa),
+                             name=f"collect-{profile.partition(':')[0]}", daemon=True).start()
+    else:
+        threading.Thread(target=_pipeline_loop, args=(stop, wappi.poll_verify_only, config.WAPPI_POLL_SECONDS),
+                         name="verify-phones", daemon=True).start()
     threading.Thread(target=_pipeline_loop, args=(stop, _parse_messages, 2),
                      kwargs={"busy_delay": 0.15}, name="parse", daemon=True).start()
     threading.Thread(target=_pipeline_loop, args=(stop, _scan_offer_candidates, 20),
