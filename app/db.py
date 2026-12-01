@@ -2,6 +2,7 @@
 объектов этого с запасом хватает, а на сервере не нужен отдельный Postgres."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -36,11 +37,17 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE (source, profile_id, msg_id)
 );
 CREATE INDEX IF NOT EXISTS ix_messages_status ON messages(status);
+CREATE INDEX IF NOT EXISTS ix_messages_pending ON messages(ts, id) WHERE status='new';
 CREATE INDEX IF NOT EXISTS ix_messages_hash ON messages(text_hash);
 CREATE INDEX IF NOT EXISTS ix_messages_chat ON messages(source, chat_id);
 CREATE INDEX IF NOT EXISTS ix_messages_ts ON messages(ts);   -- 10.11: «сообщений за сутки» без чтения всей таблицы
 -- 18.10: поиск сообщения по его номеру (фото с подписью, свои объекты) — без индекса каждый поиск перебирал всю таблицу
 CREATE INDEX IF NOT EXISTS ix_messages_msgid ON messages(source, msg_id);
+
+CREATE TABLE IF NOT EXISTS wappi_chat_cursors (
+    profile TEXT NOT NULL, chat_id TEXT NOT NULL, cursor INTEGER NOT NULL, checked_at INTEGER NOT NULL,
+    PRIMARY KEY (profile, chat_id)
+);
 
 CREATE TABLE IF NOT EXISTS listings (
     id          INTEGER PRIMARY KEY,
@@ -80,6 +87,19 @@ CREATE TABLE IF NOT EXISTS recent_views (user_id INTEGER NOT NULL, listing_id IN
 CREATE INDEX IF NOT EXISTS ix_recent_user ON recent_views(user_id, ts);
 CREATE INDEX IF NOT EXISTS ix_listings_district ON listings(district);
 CREATE INDEX IF NOT EXISTS ix_listings_complex ON listings(complex);
+
+CREATE TABLE IF NOT EXISTS properties (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    anchor_listing_id INTEGER REFERENCES listings(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    merged_into INTEGER REFERENCES properties(id)
+);
+CREATE INDEX IF NOT EXISTS ix_properties_anchor ON properties(anchor_listing_id);
+CREATE TABLE IF NOT EXISTS property_members (
+    listing_id INTEGER PRIMARY KEY REFERENCES listings(id) ON DELETE CASCADE,
+    property_id INTEGER NOT NULL REFERENCES properties(id)
+);
+CREATE INDEX IF NOT EXISTS ix_property_members_property ON property_members(property_id);
 
 CREATE TABLE IF NOT EXISTS listing_events (
     id          INTEGER PRIMARY KEY,
@@ -377,6 +397,10 @@ CREATE TABLE IF NOT EXISTS notes (
 
 # Новые поля в уже существующих таблицах (база на сервере обновится сама при запуске)
 MIGRATIONS = [
+    ("messages", "published_objects", "INTEGER"),
+    ("messages", "no_contact_objects", "INTEGER"),
+    ("messages", "revision_of", "INTEGER REFERENCES messages(id) ON DELETE SET NULL"),
+    ("chat_media", "caption_id", "INTEGER REFERENCES messages(id) ON DELETE SET NULL"),
     ("listings", "catalog_migrated", "INTEGER NOT NULL DEFAULT 0"),  # первоначальный перенос из «Яблони»
     # 27.10: сессии и просмотры в посещениях по дням (сессия — перерыв > 30 мин; просмотр — открытие страницы, не сигнал раз в минуту)
     ("visits_daily", "sessions", "INTEGER NOT NULL DEFAULT 1"),
@@ -548,6 +572,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
             except sqlite3.OperationalError as e:  # другой процесс (сайт/worker/бот) успел добавить
                 if "duplicate column" not in str(e):
                     raise
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_messages_revision ON messages(revision_of,ts DESC) WHERE revision_of IS NOT NULL")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_media_caption ON chat_media(caption_id) WHERE caption_id IS NOT NULL")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_listings_ext ON listings(ext_id) WHERE ext_id IS NOT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS ix_listings_merged_into ON listings(merged_into) WHERE merged_into IS NOT NULL")
     evidence_columns = ("type", "deal", "rooms", "room_kind", "area", "floor", "floors", "land", "complex",
@@ -757,3 +783,12 @@ def get_state(conn: sqlite3.Connection, key: str, default: str | None = None) ->
 def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute("INSERT INTO state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
     conn.commit()
+
+
+def scoped_message_id(profile_id: str, chat_id: str, msg_id: str, *revision) -> str:
+    """Ключ для коллизии или версии старого сообщения без копирования таблицы истории."""
+    return "\x1f" + json.dumps([profile_id, chat_id, msg_id, *revision], ensure_ascii=False, separators=(",", ":"))
+
+
+def provider_message_id(msg_id: str) -> str:
+    return json.loads(msg_id[1:])[2] if msg_id and msg_id.startswith("\x1f") else msg_id

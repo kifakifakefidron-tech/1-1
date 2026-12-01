@@ -217,7 +217,7 @@ def parse_csv(body: bytes) -> list[dict]:
 
 
 def sync(conn: sqlite3.Connection, body: bytes, now: int | None = None) -> dict:
-    from . import cxnorm, geoaudit, offers
+    from . import cxnorm, feed, geoaudit, offers
     from .ingest import _price_m2, _reindex, make_search_text, make_title
 
     now = int(now or time.time())
@@ -226,6 +226,8 @@ def sync(conn: sqlite3.Connection, body: bytes, now: int | None = None) -> dict:
     if db.get_state(conn, "appletv_snapshot") == signature and db.get_state(conn, IMPORTED_FORMAT) == FORMAT:
         return {"unchanged": True}
     items = parse_csv(body)  # сначала проверяем весь снимок, потом меняем базу
+    if issue := feed.check_snapshot(conn, "appletv:", {item["ext_id"] for item in items}, now):
+        return {"deferred": issue}
     managed = {*slava, artem}
     stats = dict(total=len(items), added=0, updated=0, hidden=0, chat_replaced=0)
     with conn:
@@ -322,6 +324,7 @@ def sync(conn: sqlite3.Connection, body: bytes, now: int | None = None) -> dict:
         conn.execute("INSERT OR REPLACE INTO state(key,value) VALUES (?,?)", (SYNCED, str(now)))
         conn.execute("INSERT OR REPLACE INTO state(key,value) VALUES (?,?)", (IMPORTED_FORMAT, FORMAT))
         conn.execute("INSERT OR REPLACE INTO state(key,value) VALUES ('appletv_snapshot',?)", (signature,))
+        conn.execute("DELETE FROM state WHERE key='feed_snapshot_guard:appletv:'")
         if splitting or refresh_groups or any(stats[k] for k in ("added", "updated", "hidden", "chat_replaced")):
             conn.execute("INSERT OR REPLACE INTO state(key,value) VALUES ('cache_ver',?)", (str(time.time()),))
     return stats
@@ -348,7 +351,8 @@ def maybe_sync(conn: sqlite3.Connection) -> dict | None:
         if len(body) > MAX_BYTES:
             raise ValueError("CSV «Яблони» больше допустимого размера")
         result = sync(conn, body, now)
-        db.set_state(conn, "appletv_completed_slot", str(due))
+        if not result.get("deferred"):
+            db.set_state(conn, "appletv_completed_slot", str(due))
         return result
     except Exception as e:  # noqa: BLE001 — сохраняем последний успешный снимок
         log.warning("Синхронизация «Яблони» отложена: %s", type(e).__name__)

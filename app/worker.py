@@ -48,20 +48,12 @@ def tick(conn) -> dict:
     except Exception:  # noqa: BLE001
         repaired_refs = 0
         log.exception("сохранённые ссылки объединённых карточек не обновились")
-    if config.WAPPI_ENABLED and wappi.refresh_chat_names(conn) is not None:
-        stats_r = region.hide_foreign(conn)   # чаты Сочи/Адлера/… — не показываем
-        log.info("другие города: %s", stats_r)
-    stats = {"new_messages": wappi.poll_all(conn) if config.WAPPI_ENABLED else "пауза"}
+    stats = {}
     if repaired_refs:
         stats["repeat_refs"] = repaired_refs
-    lap("wappi")
-    if not config.WAPPI_ENABLED and wappi.poll_verify_only(conn):   # пауза, но агенты ждут подтверждения номера
-        stats["verify_check"] = True
     purged = region.purge_blocked(conn)   # отключённые чаты: удалить их сообщения и объекты только оттуда
     if purged["chats"]:
         stats["purged"] = purged
-    llm.failures = 0
-    llm.parsed_messages = 0
     catalog = applet.maybe_sync(conn)
     if catalog:
         stats["appletv"] = catalog
@@ -77,10 +69,6 @@ def tick(conn) -> dict:
         if recovered:
             stats["requeued_llm_errors"] = recovered
             log.info("Возвращено в очередь после ошибки разбора: %s", recovered)
-    stats["processed"] = ingest.process_pending(conn, limit=300, budget_s=60)
-    if llm.available():
-        stats["deepseek_parsed"] = llm.parsed_messages
-        stats["deepseek_errors"] = llm.failures
     try:
         disputes = ingest.resolve_parse_disputes(conn)
         if disputes:
@@ -88,14 +76,10 @@ def tick(conn) -> dict:
     except Exception:  # noqa: BLE001
         conn.rollback()
         log.exception("не удалось применить сохранённые ответы DeepSeek")
-    lap("разбор")
+    lap("каталог и исправления")
     from . import media
     if media.trim_chat_photos(conn):   # один раз: у объявлений из чатов — по одному фото
         stats["photos_trimmed"] = True
-    if config.WAPPI_ENABLED:
-        got = media.attach(conn)   # фото из чатов — по одному в карточку объекта
-        if got["photos"]:
-            stats["photos"] = got["photos"]
     from . import thumbs
     made = thumbs.run()   # 10.11: маленькие копии фото для карточек (лента грузится быстрее)
     if made:
@@ -237,6 +221,13 @@ def tick(conn) -> dict:
     except Exception:  # noqa: BLE001
         conn.rollback()
         log.exception("перепроверка старых решений по цене не прошла")
+    from . import properties
+    try:
+        if prop := properties.refresh(conn):
+            stats["properties"] = prop
+    except Exception:  # noqa: BLE001
+        conn.rollback()
+        log.exception("Не удалось сохранить группы предложений")
     lap("повторы")
     from . import cxnorm
     cx = cxnorm.maybe_run(conn)   # один раз (ТЗ v2, P1.7): одно название на один ЖК, отчёт — в админке
@@ -293,7 +284,10 @@ def tick(conn) -> dict:
         stats["buyers_archived"] = buyers.archive(conn)
         stats["cleanup"] = ingest.cleanup_old(conn)
         db.set_state(conn, "cleanup_day", time.strftime("%Y-%m-%d"))
-    notify.check_health(conn, dict(wappi.errors), llm.failures)
+    stage = json.loads(db.get_state(conn, "pipeline_parser") or "{}")
+    collector = json.loads(db.get_state(conn, "pipeline_collector") or "{}")
+    # Ошибки провайдера живут в потоке сборщика, обработчик уведомлений читает последний завершённый проход.
+    notify.check_health(conn, collector.get("errors", {}), stage.get("failures", 0))
     lap("разовые задачи")
     notify.daily_summary(conn)
     try:
@@ -323,6 +317,80 @@ def tick(conn) -> dict:
         stats["долго"] = lap.slow
     db.set_state(conn, "worker_tick", str(int(time.time())))   # для админки: фоновая работа жива
     return stats
+
+
+def _collect_messages(conn) -> bool:
+    if config.WAPPI_ENABLED:
+        if wappi.refresh_chat_names(conn) is not None:
+            log.info("Другие города: %s", region.hide_foreign(conn))
+        added = wappi.poll_all(conn)
+    else:
+        wappi.poll_verify_only(conn)
+        added = 0
+    db.set_state(conn, "pipeline_collector", json.dumps({
+        "ts": int(time.time()), "added": added,
+        "errors": dict(wappi.errors), "unavailable_chats": len(wappi.chat_errors),
+    }))
+    log.info("Сбор: сохранено %d сообщений, недоступных чатов %d", added, len(wappi.chat_errors))
+    return bool(added)
+
+
+def _parse_messages(conn) -> bool:
+    count = ingest.process_pending(conn, limit=600, budget_s=12, catch_up=True)
+    now = int(time.time())
+    previous = json.loads(db.get_state(conn, "pipeline_parser") or "{}")
+    if now - previous.get("ts", 0) >= 30:
+        db.set_state(conn, "pipeline_parser", json.dumps({
+            "ts": now, "failures": llm.failures, "ai": llm.parsed_messages,
+        }))
+        if llm.failures:
+            log.warning("Разбор: %d ошибок DeepSeek за последние 30 секунд", llm.failures)
+        llm.failures = llm.parsed_messages = 0
+    return bool(count)
+
+
+def _attach_photos(conn) -> bool:
+    from . import media
+
+    media.recover_pending_captions(conn)
+    result = media.attach(conn)
+    if result["photos"]:
+        log.info("Фото: %s", result)
+    return bool(result["photos"])
+
+
+def _review_history(conn) -> bool:
+    from . import dupreview
+
+    result = dupreview.review_history(conn)
+    if result and result["checked"]:
+        log.info("Историческая сверка предложений: %s", result)
+    return bool(result and result["checked"])
+
+
+def _pipeline_loop(stop, task, interval: float, *, busy_delay: float | None = None):
+    conn = None
+    try:
+        while not stop.is_set():
+            started = time.monotonic()
+            delay = interval
+            try:
+                if conn is None:
+                    conn = db.connect()
+                worked = task(conn)
+                db.flush(conn)
+                if worked and busy_delay is not None:
+                    delay = busy_delay
+                else:
+                    delay = max(0.5, interval - (time.monotonic() - started))
+            except Exception:  # noqa: BLE001
+                if conn is not None:
+                    conn.rollback()
+                log.exception("Сбой этапа %s, этап повторится", task.__name__)
+            stop.wait(delay)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _review_loop(stop: threading.Event, offer_queue=None, *, cached_only=False) -> None:
@@ -374,10 +442,19 @@ def main() -> None:
             db.set_state(conn, "audit_fix", "4")
         except Exception:  # noqa: BLE001
             log.exception("исправление базы не удалось")
+    stop = threading.Event()
+    threading.Thread(target=_pipeline_loop, args=(stop, _collect_messages, config.WAPPI_POLL_SECONDS),
+                     name="collect", daemon=True).start()
+    threading.Thread(target=_pipeline_loop, args=(stop, _parse_messages, 2),
+                     kwargs={"busy_delay": 0.15}, name="parse", daemon=True).start()
+    if config.WAPPI_ENABLED:
+        threading.Thread(target=_pipeline_loop, args=(stop, _attach_photos, 15),
+                         name="photos", daemon=True).start()
     if llm.available():
-        stop_reviews = threading.Event()
+        threading.Thread(target=_pipeline_loop, args=(stop, _review_history, 20),
+                         name="offers-history", daemon=True).start()
         for queue, cached in ((None, True), (False, False), (True, False)):
-            threading.Thread(target=_review_loop, args=(stop_reviews, queue), kwargs={"cached_only": cached},
+            threading.Thread(target=_review_loop, args=(stop, queue), kwargs={"cached_only": cached},
                              daemon=True).start()
     while True:
         started = time.time()
@@ -396,9 +473,8 @@ def main() -> None:
                 notify.alert(conn, "worker", f"Ошибка в фоновой работе сайта: {e!r}"[:500], every_s=3600)
             except Exception:  # noqa: BLE001
                 pass
-        # Пока есть очередь неразобранных — почти без паузы; иначе ждём до следующего опроса
-        pause = 5 if stats.get("queue") else config.WAPPI_POLL_SECONDS - (time.time() - started)
-        time.sleep(max(5, pause))
+        # Период обработки карт, индексов и других обслуживающих задач независим от опроса Wappi.
+        time.sleep(max(5, 60 - (time.time() - started)))
 
 
 if __name__ == "__main__":

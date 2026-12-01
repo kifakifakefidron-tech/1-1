@@ -59,7 +59,8 @@
     const sec = (title, cards) => `<section class="adm2-sec"><h3>${title}</h3><div class="adm-cards">${cards.filter(Boolean).join("")}</div></section>`;
     $("overview").innerHTML = [
       sec("Объекты", [
-        card(o.listings, "на сайте"), card(o.listings_feed, "из них — СТРЕЛЫ (фид)"),
+        card(o.property_total ?? o.listings, "объектов в выдаче"), card(o.offer_total ?? o.listings, "предложений в выдаче"),
+        card(o.listings_feed, "записей из выгрузок"),
         card(o.listings_no_district, "без района — не находятся фильтром", { warn: o.listings_no_district > 0, href: "/fix?kind=nodistrict" }),
         card(o.listings_no_map, "без точки на карте", { warn: o.listings_no_map > 0, href: "/fix?kind=nogeo" }),
         card(o.listings_no_place, "скрыты: нет адреса, ЖК и района"),
@@ -90,7 +91,7 @@
         ...(o.geo_cleanup ? [card((o.geo_cleanup.rules || 0) + (o.geo_cleanup.aliases || 0), "плохих правил отключено (уборка)"),
           card(o.geo_cleanup.junk || 0, "мусорных «ЖК» убрано"), card(o.geo_cleanup.listings || 0, "объектов поправлено уборкой")] : []),
         ...(o.price_report ? [card(o.price_report.scale, "цен «в тысячах» исправлено"),
-          card(o.price_report.text, "цен вернули к цене из текста"), card(o.price_report.doubt, "цен «под вопросом»")] : []),
+          card(o.price_report.text, "цен вернули к цене из текста"), card(o.price_report.doubt, "цен отмечено прошлой проверкой")] : []),
       ]),
     ].join("") + (o.p0_report && o.p0_report.price_examples.length ? `<details class="adm-p0"><summary>Цена в карточке ≠ цене в тексте —
       ${o.p0_report.prices}</summary><p><a href="/fix?kind=price">Открыть «Сомнительные цены»</a></p><ul>${o.p0_report.price_examples.map((e) =>
@@ -100,6 +101,23 @@
       (каждую правку можно откатить в окне объекта → «История правок»)</summary><ul>${o.price_report.examples.map((e) =>
         `<li><a href="/?open=${e.id}" target="_blank">${esc(e.title)}</a> — было ${esc(Number(e.before).toLocaleString("ru-RU"))} ₽,
         стало ${esc(Number(e.after).toLocaleString("ru-RU"))} ₽ (${e.why === "text" ? "цена из текста объявления" : "цена была в тысячах"})</li>`).join("")}</ul></details>` : "");
+    if (o.pipeline) {
+      const labels = { wa: "WhatsApp", tg: "Telegram", max: "MAX" };
+      const pending = o.pipeline.sources.map((s) => `<tr><th scope="row">${labels[s.source]}</th><td>${s.received}</td><td>${s.done}</td><td>${s.matched}</td>
+        <td>${s.without_contact}</td><td>${s.rejected}</td><td>${s.errors}</td><td>${s.waiting}</td>
+        <td class="${s.oldest_minutes >= 30 ? "bad" : ""}">${s.waiting ? s.oldest_minutes + " мин" : "—"}</td></tr>`).join("");
+      const imports = Object.entries(o.pipeline.imports).map(([name, issue]) =>
+        `<li>${esc(name)} · ${esc(issue.reason)} (${issue.incoming} из ${issue.previous}). Выдача сохранена.</li>`).join("");
+      const reasons = { banned: "заблокированы", appletv: "из партнёрского каталога", expired: "устарели",
+        queue_reset: "пропущены вручную", other: "другие причины" };
+      const rejected = Object.entries(o.pipeline.skipped).map(([key, n]) => `${esc(reasons[key] || key)} · ${n}`).join(" / ");
+      $("overview").insertAdjacentHTML("beforeend", `<details class="adm-p0" open><summary>Сбор и обработка за сутки</summary>
+        <div style="overflow-x:auto"><table class="adm-bill-t"><thead><tr><th>Источник</th><th>Принято</th><th>Разобрано</th><th>Связано с карточками</th>
+        <th>Объектов без контакта</th><th>Пропущено</th><th>Ошибки</th><th>В очереди</th><th>Возраст очереди</th></tr></thead><tbody>${pending}</tbody></table></div>
+        <p>Сбор · ${day(o.pipeline.collector_at)} · Разбор · ${day(o.pipeline.parser_at)} · Недоступных чатов · ${o.pipeline.unavailable_chats}</p>
+        ${o.pipeline.history?.scanning || o.pipeline.history?.waiting ? `<p>Сверка старого каталога идёт · ${o.pipeline.history.waiting} пар ждут DeepSeek</p>` : ""}
+        ${rejected ? `<p>Причины пропуска · ${rejected}</p>` : ""}${imports ? `<ul>${imports}</ul>` : ""}</details>`);
+    }
     if (o.billing) {   // 18.10: оплаты сервисов — напоминание за 2 дня и в день оплаты (колокольчик + письмо)
       const d = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" }) : "—");
       $("overview").insertAdjacentHTML("beforeend", `<details class="adm-p0 adm-bill" open><summary>Оплаты сервисов — напомню за 2 дня до срока</summary>

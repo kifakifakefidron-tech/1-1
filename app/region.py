@@ -170,10 +170,6 @@ def _link(source: str, chat_id: str, link: str | None) -> str | None:
 
 def chats_for_admin(conn: sqlite3.Connection) -> list[dict]:
     """Все чаты: сколько сообщений, сколько объектов на сайте, когда было последнее, ссылка (если есть)."""
-    _retry(lambda: (conn.execute("""INSERT OR IGNORE INTO chats (source, chat_id, name, foreign_place)
-                    SELECT source, chat_id, MAX(chat_name), 0 FROM messages
-                    WHERE chat_id IS NOT NULL AND chat_id != '' AND source IN ('wa', 'tg', 'max') GROUP BY 1, 2"""),
-                    conn.commit()))
     stats = {(r[0], r[1]): (r[2], r[3], r[4]) for r in conn.execute(
         "SELECT source, chat_id, COUNT(*), MAX(ts), MAX(chat_name) FROM messages GROUP BY 1, 2")}
     objs = {(r[0], r[1]): r[2] for r in conn.execute(
@@ -181,14 +177,17 @@ def chats_for_admin(conn: sqlite3.Connection) -> list[dict]:
            JOIN messages m ON m.id = e.message_id JOIN listings l ON l.id = e.listing_id AND l.is_active = 1
            GROUP BY 1, 2""")}
     out = []
-    for r in conn.execute("SELECT * FROM chats").fetchall():
-        k = (r["source"], r["chat_id"])
-        n, last, msg_name = stats.get(k, (0, None, None))
-        name = r["name"] or msg_name
-        out.append({"source": r["source"], "chat_id": r["chat_id"], "name": name, "blocked": r["blocked"],
-                    "purged": bool(r["purged_at"]),
-                    "foreign": is_foreign(name), "messages": n, "last_ts": last, "listings": objs.get(k, 0),
-                    "link": _link(r["source"], r["chat_id"], r["link"] if "link" in r.keys() else None)})
+    registry = {(r["source"], r["chat_id"]): dict(r) for r in conn.execute("SELECT * FROM chats")}
+    known = registry.keys() | {k for k in stats if k[0] in ("wa", "tg", "max") and k[1]}
+    for key in known:
+        r = registry.get(key, {})
+        source, chat_id = key
+        n, last, msg_name = stats.get(key, (0, None, None))
+        name = r.get("name") or msg_name
+        out.append({"source": source, "chat_id": chat_id, "name": name, "blocked": r.get("blocked", 0),
+                    "purged": bool(r.get("purged_at")),
+                    "foreign": is_foreign(name), "messages": n, "last_ts": last, "listings": objs.get(key, 0),
+                    "link": _link(source, chat_id, r.get("link"))})
     out.sort(key=lambda c: (-c["listings"], -c["messages"], c["name"] or "я"))
     return out
 

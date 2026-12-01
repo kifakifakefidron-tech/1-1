@@ -141,10 +141,16 @@ def photo_post(conn: sqlite3.Connection, row) -> bool:
     if row["source"] == "chat" and json.loads(row["photos"] or "[]"):
         return True
     # 18.10: «пост с фото» — только фото с подписью (то же сообщение), как и привязка фото (media._listing_for);
-    # поиск по UNIQUE (source, msg_id) у chat_media — по индексу (раньше «±3 мин» с OR перебирало всю таблицу)
-    for m in conn.execute("""SELECT m.id, m.source, m.msg_id FROM listing_events e
+    from . import db
+
+    for m in conn.execute("""SELECT m.id, m.source, m.profile_id, m.chat_id, m.msg_id FROM listing_events e
                              JOIN messages m ON m.id = e.message_id WHERE e.listing_id = ?""", (row["id"],)).fetchall():
-        if not conn.execute("SELECT 1 FROM chat_media WHERE source = ? AND msg_id = ? LIMIT 1", (m["source"], m["msg_id"])).fetchone():
+        native = db.provider_message_id(m["msg_id"])
+        scoped = db.scoped_message_id(m["profile_id"], m["chat_id"], native)
+        if not conn.execute("""SELECT 1 FROM chat_media WHERE caption_id=?
+            UNION ALL SELECT 1 FROM chat_media WHERE source=? AND chat_id=? AND msg_id IN (?,?)
+                AND (? IS NULL OR profile_id=?) LIMIT 1""",
+                            (m["id"], m["source"], m["chat_id"], native, scoped, m["profile_id"], m["profile_id"])).fetchone():
             continue
         if conn.execute("SELECT COUNT(DISTINCT listing_id) FROM listing_events WHERE message_id = ?", (m["id"],)).fetchone()[0] > 1:
             continue   # портянка

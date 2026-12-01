@@ -403,7 +403,7 @@ def test_confident_cached_pair_skips_manual_queue_even_during_api_pause(conn, mo
     assert after["ai_waiting"] == 0 and after["counts"]["open"] == 2 and after["ai_auto"] == 1
 
 
-def test_ready_deepseek_decisions_are_applied_as_saved_and_join_offer_groups(conn, monkeypatch):
+def test_ready_deepseek_decisions_respect_conflicting_addresses_and_floors(conn, monkeypatch):
     from app import offer_scan
 
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
@@ -427,7 +427,7 @@ def test_ready_deepseek_decisions_are_applied_as_saved_and_join_offer_groups(con
         {"verdict": "diff", "confidence": 0.74},
     ))
     monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: next(responses))
-    expected = dict(zip((market, linked, repeat, different, low), ("market", "linked", "repeat", "diff", "open")))
+    expected = dict(zip((market, linked, repeat, different, low), ("open", "open", "open", "diff", "open")))
     for pid in expected:
         ai = dupreview.ask_ai(conn, pid)["ai"]
         ai.update(applied=False, background_review_version=3, manual_reason="Есть расхождение в характеристиках квартиры.")
@@ -438,16 +438,11 @@ def test_ready_deepseek_decisions_are_applied_as_saved_and_join_offer_groups(con
     rows = conn.execute("SELECT * FROM listings WHERE id IN (?,?) ORDER BY id", (b, c)).fetchall()
     assert offer_scan._save(conn, *rows, "Фотографии", False) is None
     assert dupreview.resolve_exact_repeats(conn, limit=-1, budget_s=None)["merged"] == 0
-    assert dupreview.auto_review(conn, learned=True, cached_only=True)["applied"] == 4
+    assert dupreview.auto_review(conn, learned=True, cached_only=True)["applied"] == 1
     assert dict(conn.execute("SELECT id,status FROM dup_pairs")) == expected
-    assert set(r["id"] for r in offers.groups(conn)[c]) == {a, b, c}
-    conn.execute("UPDATE listings SET floor=16 WHERE id=?", (c,))
-    dupreview.recheck_changed(conn)
-    assert set(r["id"] for r in offers.groups(conn)[a]) == {a, b, c}
-    assert tuple(conn.execute("SELECT status,kind,keep_id FROM dup_pairs WHERE id=?", (repeat,)).fetchone()) == (
-        "repeat", "auto_price_revision", fresh,
-    )
-    assert dupreview.pairs(conn, limit=0)["ai_auto"] == 4
+    assert not offers.groups(conn)
+    assert conn.execute("SELECT COUNT(*) FROM listings WHERE id IN (?,?) AND is_active=1", (older, fresh)).fetchone()[0] == 2
+    assert dupreview.pairs(conn, limit=0)["ai_auto"] == 1
 
 
 def aviator(conn, price, ts, *, text_edit=None):

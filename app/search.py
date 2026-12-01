@@ -605,7 +605,7 @@ def search(conn: sqlite3.Connection, qr: Query, now: int, with_contacts: bool, *
     if qr.sort == "budget" and qr.budget_near:   # ближе к бюджету клиента
         order = f"l.price IS NULL, ABS(l.price - {int(qr.budget_near)}) ASC, l.id DESC"
     if group_offers:
-        return _grouped_search(conn, qr, where, params, order, size, page, now)
+        return _grouped_search(conn, qr, where, params, order, size, page, now, with_contacts)
     if qr.hl:   # новое в сохранённом поиске — наверх
         order = f"(l.catalog_migrated = 0 AND l.first_seen > {int(qr.hl)}) DESC, " + order
     total = conn.execute(f"SELECT COUNT(*) FROM listings l WHERE {where}", params).fetchone()[0]
@@ -698,19 +698,31 @@ def catalog_counts(conn, now: int) -> dict:
     return out
 
 
-def _grouped_search(conn, qr, where, params, order, size, page, now):
-    from . import hooks, offers
+def _catalog_selection(conn, qr, candidates, groups, now, archived=None):
+    from . import offers
 
-    candidates = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {where} ORDER BY {order}", params).fetchall()
-    groups = offers.groups(conn) if candidates else {}
-    archived = offers.archived_publications(conn) if candidates else {}
     hidden = offers.hidden_ids(conn, qr.hide_user)
+    if qr.exclude_client and candidates:
+        picked = {r[0] for r in conn.execute("""SELECT listing_id FROM client_items WHERE client_id=?
+            UNION SELECT listing_id FROM client_hidden WHERE client_id=?""", (qr.exclude_client, qr.exclude_client))}
+        for lid in picked:
+            hidden.update(row["id"] for row in groups.get(lid, ()))
+    candidates = [row for row in candidates if row["id"] not in hidden]
     matching = {r["id"] for r in candidates}
     if candidates and (qr.since or qr.new_days):
         cutoff = max(qr.since + 1 if qr.since else 0, now - qr.new_days * 86400 if qr.new_days else 0)
         matching = _recent_offer_ids(candidates, groups, offers.repeat_publications(conn), cutoff)
         candidates = [row for row in candidates if row["id"] in matching]
-    unique = _catalog_entries(candidates, groups, archived, hidden, matching)
+    return _catalog_entries(candidates, groups, archived or {}, hidden, matching), matching
+
+
+def _grouped_search(conn, qr, where, params, order, size, page, now, with_contacts):
+    from . import hooks, offers, properties
+
+    candidates = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {where} ORDER BY {order}", params).fetchall()
+    groups = offers.groups(conn) if candidates else {}
+    archived = offers.archived_publications(conn) if candidates else {}
+    unique, matching = _catalog_selection(conn, qr, candidates, groups, now, archived)
     if order == NEWEST_FIRST:
         unique.sort(key=lambda entry: (entry[1][1], -entry[1][0], -entry[1][2]))
     if qr.hl:
@@ -721,9 +733,12 @@ def _grouped_search(conn, qr, where, params, order, size, page, now):
         ids = [lid for lid, _, _ in chunk]
         rows = {r["id"]: r for r in conn.execute(f"SELECT l.*, {VERIFIED} AS verified FROM listings l "
                 f"WHERE l.is_active = 1 AND l.id IN ({','.join('?' * len(ids))})", ids)}
+        property_ids = properties.ids_for(conn, ids)
         for lid, (first_seen, migrated, _), visible in chunk:
             if lid in rows:
-                item = row_to_item(rows[lid], False)
+                item = row_to_item(rows[lid], with_contacts)
+                if lid in property_ids:
+                    item["property_id"] = property_ids[lid]
                 item.update(first_seen=first_seen, catalog_migrated=bool(migrated))
                 if visible:
                     summary = offers.summary(visible, matching)
@@ -736,59 +751,80 @@ def _grouped_search(conn, qr, where, params, order, size, page, now):
 
 
 def map_points(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
-    """Точки для карты по тем же фильтрам + сколько объектов без точки (чтобы было видно, что не потеряны)."""
+    """Одна метка на квартиру, с ценой среди подходящих предложений."""
+    from . import offers
+
     where, params = _where(qr, now)
-    rows = conn.execute(
-        f"""SELECT l.id, l.lat, l.lon, l.price, l.complex, {GEO_LEVEL} AS level, l.price_doubt IS 1 AS doubt
-            FROM listings l WHERE {where} AND l.lat IS NOT NULL LIMIT 20000""",
-        params,
-    ).fetchall()
-    total, pending = conn.execute(
-        f"SELECT COUNT(*), SUM(l.lat IS NULL AND l.geo_status = 'pending') FROM listings l WHERE {where}", params).fetchone()
-    points, hidden = [], 0
-    groups: dict[str, dict] = {}
-    for r in rows:
-        if r["level"] in ("street", "district"):
-            hidden += 1          # середина улицы / центр района — не метка: «адрес уточняется», объект в списке
-        elif r["level"] == "complex" and r["complex"]:
-            k = geo.complex_key(r["complex"]) or r["complex"]
-            g = groups.setdefault(k, {"complex": r["complex"], "lat": round(r["lat"], 5), "lon": round(r["lon"], 5), "n": 0,
-                                      "price_min": None})
-            g["n"] += 1
-            if r["price"] and not r["doubt"] and (g["price_min"] is None or r["price"] < g["price_min"]):
-                g["price_min"] = r["price"]
-        else:   # 17.10: только то, что нужно метке (ценник); заголовок, фото и адрес окошко берёт из /api/listings/{id}
-            points.append({"id": r["id"], "lat": round(r["lat"], 5), "lon": round(r["lon"], 5), "price": r["price"],
-                           "level": r["level"]})
-    return {"points": points, "complexes": sorted(groups.values(), key=lambda g: -g["n"]), "total": total,
-            "pending": pending or 0, "approx_hidden": hidden}
+    rows = conn.execute(f"""SELECT l.id,l.first_seen,l.catalog_migrated,l.lat,l.lon,l.price,l.complex,
+        l.geo_status,{GEO_LEVEL} AS level,l.price_doubt IS 1 AS doubt FROM listings l WHERE {where} ORDER BY l.id""",
+        params).fetchall()
+    by_id = {r["id"]: r for r in rows}
+    index = offers.groups(conn) if rows else {}
+    entries, matching = _catalog_selection(conn, qr, rows, index, now)
+    points, pending, approx = [], 0, 0
+    complexes = {}
+    for lid, _, visible in entries:
+        candidates = [by_id[r["id"]] for r in visible if r["id"] in matching] if visible else [by_id[lid]]
+        real = [r for r in candidates if r["lat"] is not None and r["lon"] is not None
+                and r["level"] not in ("district", "street")]
+        if not real:
+            pending += any(r["lat"] is None and r["geo_status"] == "pending" for r in candidates)
+            approx += any(r["level"] in ("street", "district") for r in candidates)
+            continue
+        point = min(real, key=lambda r: (r["level"] == "complex", r["id"] != lid, r["id"]))
+        price = min((r["price"] for r in candidates if r["price"] and not r["doubt"]), default=None)
+        lat, lon = round(point["lat"], 5), round(point["lon"], 5)
+        if point["level"] == "complex" and point["complex"]:
+            k = geo.complex_key(point["complex"]) or point["complex"]
+            group = complexes.setdefault(k, {"complex": point["complex"], "lat": lat, "lon": lon,
+                                              "n": 0, "offer_n": 0, "price_min": None})
+            group["n"] += 1
+            group["offer_n"] += len(candidates)
+            if price is not None and (group["price_min"] is None or price < group["price_min"]):
+                group["price_min"] = price
+        else:
+            points.append({"id": lid, "lat": lat, "lon": lon, "price": price,
+                           "level": point["level"], "offer_n": len(candidates)})
+    return {"points": points, "complexes": sorted(complexes.values(), key=lambda g: -g["n"]),
+            "total": len(entries), "offer_total": _count_offers(entries, matching), "pending": pending, "approx_hidden": approx}
 
 
 def facets(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
-    """Счётчики для фильтров: районы и ЖК с учётом остальных фильтров."""
+    """Счётчики квартир и предложений в районах и ЖК по фильтрам выдачи."""
+    from collections import Counter, defaultdict
+    from . import offers
+
+    index = offers.groups(conn)
     base = Query(**{**qr.__dict__, "districts": [], "complexes": []})
     where, params = _where(base, now)
-    districts = conn.execute(
-        f"""SELECT name, COUNT(*) AS n FROM (
-                SELECT l.district AS name FROM listings l WHERE {where} AND l.district IS NOT NULL
-                UNION ALL
-                SELECT j.value FROM listings l, json_each(l.extra_districts) j WHERE {where})
-            GROUP BY 1 ORDER BY n DESC""",
-        params + params).fetchall()
-    # Разные написания одного ЖК — одна строка в фильтре (самое частое написание). База считает по написаниям,
-    # а склеиваем по ключу ЖК уже в Python: так ключ считается для сотни названий, а не для каждого объекта
-    groups: dict[str, list] = {}
-    for name, n in conn.execute(f"SELECT l.complex, COUNT(*) FROM listings l WHERE {where} AND l.complex IS NOT NULL "
-                                f"GROUP BY l.complex", params):
-        g = groups.setdefault(geo.complex_key(name), [name, n, 0])
-        if n > g[1]:
-            g[0], g[1] = name, n
-        g[2] += n
-    complexes = sorted(({"name": name, "n": total} for name, _, total in groups.values()), key=lambda c: -c["n"])[:300]
-    # 29.10: сколько «Горячих предложений» при остальных фильтрах — число на кнопке
-    hot_where, hot_params = _where(Query(**{**qr.__dict__, "hot": True}), now)
-    hot = conn.execute(f"SELECT COUNT(*) FROM listings l WHERE {hot_where}", hot_params).fetchone()[0]
-    return {"districts": [dict(r) for r in districts], "complexes": complexes, "hot": hot}
+    rows = conn.execute(f"""SELECT l.id,l.first_seen,l.catalog_migrated,l.district,l.extra_districts,l.complex
+                            FROM listings l WHERE {where}""", params).fetchall()
+    entries, matching = _catalog_selection(conn, base, rows, index, now)
+    by_id = {r["id"]: r for r in rows}
+    districts = defaultdict(set)
+    complexes = defaultdict(set)
+    district_offers, complex_offers, labels = Counter(), Counter(), defaultdict(Counter)
+    for lid, _, visible in entries:
+        members = [by_id[r["id"]] for r in visible if r["id"] in matching] if visible else [by_id[lid]]
+        for r in members:
+            names = {r["district"], *json.loads(r["extra_districts"] or "[]")}
+            for name in names - {None, ""}:
+                districts[name].add(lid)
+                district_offers[name] += 1
+            if r["complex"]:
+                key = geo.complex_key(r["complex"]) or r["complex"]
+                complexes[key].add(lid)
+                complex_offers[key] += 1
+                labels[key][r["complex"]] += 1
+    hot_q = Query(**{**qr.__dict__, "hot": True})
+    hot_where, hot_params = _where(hot_q, now)
+    hot_rows = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {hot_where}", hot_params).fetchall()
+    hot, hot_matching = _catalog_selection(conn, hot_q, hot_rows, index, now)
+    return {"districts": [{"name": key, "n": len(ids), "offer_n": district_offers[key]}
+                          for key, ids in sorted(districts.items(), key=lambda x: (-len(x[1]), x[0]))],
+            "complexes": [{"name": labels[key].most_common(1)[0][0], "n": len(ids), "offer_n": complex_offers[key]}
+                          for key, ids in sorted(complexes.items(), key=lambda x: (-len(x[1]), x[0]))[:300]],
+            "hot": len(hot), "hot_offers": _count_offers(hot, hot_matching)}
 
 
 def listing_detail(conn: sqlite3.Connection, listing_id: int, with_contacts: bool,

@@ -510,11 +510,11 @@ def new_matches(conn: sqlite3.Connection, now: int | None = None) -> int:
         conn.execute("UPDATE clients SET match_seen = ? WHERE id = ?", (now, c["id"]))
         if not since:
             continue
-        res = search.search(conn, query_for(c, c["user_id"], since=since, size=50), now, False)
+        res = search.search(conn, query_for(c, c["user_id"], since=since, size=50), now, False, group_offers=True)
         items = res["items"]
         if not items:
             continue
-        n = len(items)
+        n = res["total"]
         url = f"/clients?id={c['id']}&fresh={since}"
         notices.add(conn, c["user_id"], "client", f"Под {c['name']}: {n} {_plural(n, 'новый объект', 'новых объекта', 'новых объектов')}",
                     " · ".join((x.get("complex") and f"ЖК {x['complex']}" or x["title"]) for x in items[:3]),

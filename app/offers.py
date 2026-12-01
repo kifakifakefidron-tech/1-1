@@ -222,6 +222,17 @@ def identity_conflict(a, b, *, allow_partial=False) -> bool:
         for_review=True, houses=(house_a, house_b))
 
 
+def group_conflict(a, b) -> bool:
+    """Явные расхождения, которые даже уверенная связь не может распространить на группу."""
+    street_a, house_a, conflict_a = review_address(a)
+    street_b, house_b, conflict_b = review_address(b)
+    return (a["deal"] != b["deal"] or property_type(a["type"]) != property_type(b["type"])
+            or conflict_a or conflict_b or _different(street_a, street_b)
+            or (street_a and street_b and different_buildings(house_a, house_b, allow_partial=True))
+            or _unit_details_conflict(a, b) or _different(words(a["settlement"]), words(b["settlement"]))
+            or any(a[field] is not None and b[field] is not None and a[field] != b[field] for field in ("floor", "rooms")))
+
+
 def similar_signals(a, b, place_a, place_b):
     """Совпадения для подсказки и ручной проверки. Цена без характеристик не считается."""
     if not any(x and x == y for x, y in zip(place_a, place_b)) or _conflicts(a, b, place_a, place_b, for_review=True):
@@ -319,12 +330,17 @@ def representatives(group, hidden: set[int]) -> dict:
     by_agent = {}
     shown = [row for row in group if row["id"] not in hidden]
     keys = {row["id"]: agent_key(row) for row in shown}
-    for row in sorted(shown, key=lambda r: (not r.get("kept"), not is_site(r), -r["last_seen"], -r["first_seen"], -r["id"])):
+    def current_version(row):
+        published = row.get("description_ts") or row["last_seen"]
+        return not row.get("kept"), -published, not is_site(row), -row["first_seen"], -row["id"]
+
+    ordered = sorted(shown, key=current_version)
+    for row in ordered:
         if row.get("repeat_id") is not None:
             versions.setdefault(row["repeat_id"], row)
             family_keys[row["repeat_id"]].add(keys[row["id"]])
     aliases = {}
-    for row in sorted(shown, key=lambda r: not r.get("kept")):
+    for row in ordered:
         repeat_id = row.get("repeat_id")
         version = versions.get(repeat_id, row)
         aliases[row["id"]] = ("repeat", repeat_id) if len(family_keys.get(repeat_id, ())) > 1 else keys[version["id"]]
@@ -443,17 +459,21 @@ def _build_groups(conn: sqlite3.Connection):
                  AND COALESCE(CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied') END,0)=0)""").fetchall()
     decisions = {(a, b): status for a, b, status, *_ in stored}
     manual_links = {(a, b) for a, b, status, user_id, *_ in stored if status == "market" and (user_id or 0) > 0}
+    manual_blocks = {(a, b) for a, b, status, user_id, *_ in stored
+                     if status == "split" or status == "diff" and (user_id or 0) > 0}
     trusted_links = {(a, b) for a, b, status, _, applied, _, _, trusted in stored
-                     if status in ("market", "linked") and applied and trusted}
+                     if status in LINK_STATUSES and applied and trusted}
     verified_links = manual_links | {
         (a, b) for a, b, status, _, applied, kind, confidence, _ in stored
-        if status in ("market", "linked") and (kind == VERIFIED_KIND or (applied and CONFIDENCE <= (confidence or 0) <= 1))
+        if status in LINK_STATUSES and (kind == VERIFIED_KIND or (applied and CONFIDENCE <= (confidence or 0) <= 1))
     }
     aliases = dict(conn.execute("SELECT id, merged_into FROM listings WHERE hidden_reason=? AND merged_into IS NOT NULL",
                                 (MERGED_REPEAT,)))
 
     def active_id(lid):
-        while lid in aliases:
+        seen = set()
+        while lid in aliases and lid not in seen:
+            seen.add(lid)
             lid = aliases[lid]
         return lid
 
@@ -461,7 +481,9 @@ def _build_groups(conn: sqlite3.Connection):
         l.complex, l.rooms, l.room_kind, l.floor, l.floors, l.area, l.land, l.photos, l.phones, l.phone_roles,
         l.price, l.price_doubt, l.last_seen,
         l.ext_id, l.owner_user_id, l.district, l.repair, l.price_m2, l.first_seen, l.catalog_migrated, l.fragment, l.description,
-        l.id IN (SELECT keep_id FROM dup_pairs WHERE status='repeat' AND drop_id IS NOT NULL) AS kept,
+        l.description_ts,
+        l.id IN (SELECT keep_id FROM dup_pairs WHERE status='repeat' AND drop_id IS NOT NULL
+                 AND COALESCE(user_id,0)>0) AS kept,
         CASE WHEN l.source = 'own' THEN (SELECT MAX(e.ts) FROM listing_edits e
             WHERE e.listing_id = l.id AND e.field = 'confirm' AND e.new = '"yes"' AND e.reverted = 0) END AS confirmed_at
         FROM listings l WHERE l.is_active = 1 AND (
@@ -477,6 +499,8 @@ def _build_groups(conn: sqlite3.Connection):
             verified_links.discard((a, b))
     repeats = _repeat_ids(decisions)
     if aliases:
+        manual_blocks.update(tuple(sorted((active_id(a), active_id(b)))) for a, b in tuple(manual_blocks)
+                             if active_id(a) != active_id(b))
         # Прямой вердикт по двум оставшимся карточкам важнее любой связи их прежних версий.
         for (a, b), status in sorted(decisions.items(), key=lambda item: item[1] not in ("diff", "split")):
             pair = tuple(sorted((active_id(a), active_id(b))))
@@ -490,7 +514,7 @@ def _build_groups(conn: sqlite3.Connection):
                     trusted_links.add(pair)
     approved = sorted(((a, b) for (a, b), status in decisions.items() if status in LINK_STATUSES
                        and a in rows and b in rows
-                       and ((a, b) in trusted_links or rows[a]["deal"] == rows[b]["deal"])),
+                       and (a, b) not in manual_blocks and rows[a]["deal"] == rows[b]["deal"]),
                       key=lambda pair: (pair in trusted_links, decisions[pair] == "linked",
                                         decisions[pair] != "repeat", pair not in manual_links, pair))
     confirmed_roots = _connected_ids(pair for pair in approved if pair in manual_links)
@@ -516,7 +540,7 @@ def _build_groups(conn: sqlite3.Connection):
             same_contact = bool(phones_a & phones_b)
             if same_contact and (phones_a != phones_b or agent_key(rows[a]) != agent_key(rows[b])):
                 continue
-            if pair not in decisions and not review_price_gap(rows[a], rows[b]) and not identity_conflict(rows[a], rows[b]) \
+            if pair not in decisions and pair not in manual_blocks and not review_price_gap(rows[a], rows[b]) and not identity_conflict(rows[a], rows[b]) \
                     and _matching_photos(rows[a], rows[b], photos_a & photos_b, single_photo, exact=same_contact):
                 pairs.add(pair)
     verified_roots = _connected_ids(pairs.difference(approved) | verified_links.intersection(approved))
@@ -550,7 +574,16 @@ def _build_groups(conn: sqlite3.Connection):
         status = decisions.get((a, b))
         confirmed = (a, b) in verified_links or (
             status != "linked" and (status in ("repeat", "market") or left in manual_groups or right in manual_groups))
-        if left != right and ((a, b) in trusted_links or all(consistent(i, j, confirmed) for i in left for j in right)):
+        if left == right:
+            continue
+        across = [(min(i, j), max(i, j)) for i in left for j in right]
+        if any(pair in manual_blocks for pair in across):
+            continue
+        if (a, b) in trusted_links:
+            allowed = all(pair in manual_links or not group_conflict(rows[pair[0]], rows[pair[1]]) for pair in across)
+        else:
+            allowed = all(consistent(i, j, confirmed) for i, j in across)
+        if allowed:
             group = tuple(sorted(left + right))
             linked.update(dict.fromkeys(group, group))
             if confirmed:

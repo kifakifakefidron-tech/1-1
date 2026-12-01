@@ -31,6 +31,7 @@ PAGE = 400          # WhatsApp: сообщений за запрос
 CHAT_PAGE = 100     # Telegram/MAX: сообщений чата за запрос (максимум API)
 CHATS_PAGE = 200    # Telegram/MAX: чатов за запрос
 MAX_PAGES = 50
+CHAT_RECHECK_SECONDS = 180
 _shown_fields: set[str] = set()
 errors: dict[str, str] = {}  # профиль → последняя ошибка в этом цикле (для уведомлений)
 
@@ -92,8 +93,14 @@ def _ts(v) -> int | None:
     """Время в секундах (MAX отдаёт миллисекунды)."""
     try:
         n = int(float(v))
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError, OverflowError):
+        if not isinstance(v, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(v)
+        except ValueError:
+            return None
+        return int((parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp())
     return n // 1000 if n > 10**11 else n
 
 
@@ -139,7 +146,7 @@ def _since(cursor: int) -> str:
 def _store(conn: sqlite3.Connection, source: str, profile_id: str, m: dict,
            chat_id: str | None = None, chat_name: str | None = None, group: bool | None = None) -> tuple[bool, int | None]:
     """Сохранить одно сообщение. Возвращает (добавлено, время)."""
-    ts = _ts(m.get("time") or m.get("timestamp"))
+    ts = _message_time(m)
     if m.get("fromMe") and not config.WAPPI_INCLUDE_FROM_ME:
         return False, ts
     is_group = group if group is not None else _is_group(source, m)
@@ -161,15 +168,16 @@ def _store(conn: sqlite3.Connection, source: str, profile_id: str, m: dict,
     if region.is_excluded(conn, source, cid, chat_name):   # чат другого города или отключён в админке
         return False, ts
     sender = _sender_phone(m, source)
-    if is_photo:   # фото из альбома объявления — привяжем к объекту (app/media.py)
-        media.remember(conn, source, profile_id, cid, sender, str(m.get("id") or ""), ts)
-    if len(text) < 30:
-        return False, ts
-    mid = ingest.add_message(
-        conn, source=source, text=text, ts=ts or int(time.time()), profile_id=profile_id,
-        chat_id=cid, chat_name=chat_name,
-        msg_id=str(m.get("id") or ""), sender=sender, sender_name=m.get("senderName"),
-    )
+    msg_id = str(m.get("id") or "")
+    mid = None
+    if len(text) >= 30:
+        mid = ingest.add_message(
+            conn, source=source, text=text, ts=ts or int(time.time()), profile_id=profile_id, chat_id=cid,
+            chat_name=chat_name, msg_id=msg_id, sender=sender, sender_name=m.get("senderName"),
+            commit=False, track_edits=bool(ts and msg_id),
+        )
+    if is_photo:
+        media.remember(conn, source, profile_id, cid, sender, msg_id, ts, caption_id=mid)
     return bool(mid), ts
 
 
@@ -223,101 +231,138 @@ def _show_fields(profile: str, what: str, obj: dict) -> None:
         log.info("Wappi %s: пример полей (%s): %s", profile, what, sorted(obj.keys()))
 
 
+def _message_time(message):
+    return max((value for k in ("timestamp", "time", "edit_date", "edited_at")
+                if (value := _ts(message.get(k))) is not None), default=None)
+
+
 def _fresh(m: dict, cursor: int) -> bool:
-    ts = _ts(m.get("time") or m.get("timestamp"))
+    ts = _message_time(m)
     return ts is None or ts >= cursor - 300
 
 
-def _poll_all_messages(conn, profile, source, profile_id, token, cursor) -> tuple[int, int, int]:
-    """WhatsApp: все сообщения всех чатов одним запросом (постранично).
-
-    Wappi фильтр по дате не соблюдает и отдаёт всю историю, поэтому идём от новых
-    к старым и останавливаемся, как только дошли до уже забранного (курсор)."""
+def _poll_messages(conn, profile, source, profile_id, token, cursor, *, chat_id=None, chat_name=None, personal=None):
+    """Курсор подтверждается после успешного обхода окна, сохранённые страницы повторять безопасно."""
+    size = PAGE if chat_id is None else CHAT_PAGE
+    path = f"{PREFIX[source]}/messages/{'all/get' if chat_id is None else 'get'}"
     added = received = 0
     newest = cursor
     for page in range(MAX_PAGES):
-        params = {"profile_id": profile_id, "limit": PAGE, "offset": page * PAGE,
+        params = {"profile_id": profile_id, "limit": size, "offset": page * size,
                   "date": _since(cursor), "order": "desc"}
+        if chat_id is not None:
+            params.update(chat_id=chat_id, mark_all="false")
         db.flush(conn)
-        payload = _call(profile, f"{PREFIX[source]}/messages/all/get", params, token)
+        payload = _call(profile, path, params, token, chat=chat_id)
         if payload is None:
-            break
+            return added, received, cursor, False
+        if not isinstance(payload, list) and not (
+                isinstance(payload, dict) and any(isinstance(payload.get(key), list)
+                                                  for key in ("messages", "data", "result"))):
+            log.warning("Wappi %s: неожиданный формат списка сообщений, позиция сохранена", profile)
+            return added, received, cursor, False
         batch = _list(payload, ("messages", "data", "result"))
         if batch:
             _show_fields(profile, "сообщение", batch[0])
         fresh = [m for m in batch if _fresh(m, cursor)]
         received += len(fresh)
-        for m in fresh:
-            ok, ts = _store(conn, source, profile_id, m)
-            added += ok
-            newest = max(newest, ts or 0)
-        if len(batch) < PAGE or len(fresh) < len(batch):
-            break
+        # Во время HTTP-запросов транзакция закрыта. Пишем пачками по 40, чтобы оставить время вебу.
+        for start in range(0, len(fresh), 40):
+            with conn:
+                for message in fresh[start:start + 40]:
+                    if personal is not None and not message.get("_chat_phone"):
+                        message = {**message, "_chat_phone": _chat_phone(personal)}
+                    ok, ts = _store(conn, source, profile_id, message, chat_id=chat_id, chat_name=chat_name,
+                                    group=None if chat_id is None else personal is None)
+                    added += ok
+                    newest = max(newest, ts or 0)
+        if len(batch) < size or chat_id is None and len(fresh) < len(batch):
+            return added, received, newest, True
+    log.warning("Wappi %s: окно сообщений не дочитано за %d страниц, позиция сохранена", profile, MAX_PAGES)
+    return added, received, cursor, False
+
+
+def _poll_all_messages(conn, profile, source, profile_id, token, cursor) -> tuple[int, int, int]:
+    """WhatsApp отдаёт единый хронологический поток всех чатов профиля."""
+    added, received, newest, _ = _poll_messages(conn, profile, source, profile_id, token, cursor)
     return added, received, newest
 
 
 def _poll_by_chats(conn, profile, source, profile_id, token, cursor) -> tuple[int, int, int]:
-    """Telegram/MAX: список чатов → группы с новыми сообщениями → сообщения каждой."""
-    chats: list[dict] = []
+    """Telegram/MAX: непрочитанный чат сохраняет свою позицию независимо от остальных."""
+    verify_only = _verify_only["on"]
+    now = int(time.time())
+    bootstrap = cursor
+    cursors = {}
+    if not verify_only:
+        key = f"wappi_chat_bootstrap:{profile}"
+        value = db.get_state(conn, key)
+        if value is None:
+            db.set_state(conn, key, str(cursor))
+        else:
+            bootstrap = max(int(value), now - config.WAPPI_BACKFILL_HOURS * 3600)
+        cursors = {r["chat_id"]: (r["cursor"], r["checked_at"]) for r in conn.execute(
+            "SELECT chat_id,cursor,checked_at FROM wappi_chat_cursors WHERE profile=?", (profile,))}
+
+    chats = {}
     for page in range(10):
         params = {"profile_id": profile_id, "limit": CHATS_PAGE, "offset": page * CHATS_PAGE,
                   "show_all": "true", "order": "desc"}
         db.flush(conn)
         payload = _call(profile, f"{PREFIX[source]}/chats/get", params, token)
         if payload is None:
-            return 0, 0, cursor
+            break     # уже найденные чаты всё равно можно безопасно прочитать
         batch = _list(payload, ("dialogs", "chats", "data", "result"))
         if batch:
             _show_fields(profile, "чат", batch[0])
-        old = False
-        for c in batch:
-            region.save_chat(conn, source, str(c.get("id") or c.get("chatId") or c.get("chat_id") or ""),
-                             c.get("name") or c.get("title") or c.get("chat_name"), _chat_link(source, c))
-            last = _ts(c.get("last_timestamp") or c.get("last_time") or c.get("timestamp"))
-            if last is not None and last < cursor - 300:
-                old = True
-                continue
-            if _is_group(source, c):
-                if not _verify_only["on"]:
-                    chats.append(c)
-            elif source in config.VERIFY_CHANNELS and _verify_pending(conn):
-                c = {**c, "_personal": True}   # личка: ищем только коды подтверждения номера
-                chats.append(c)
-        if len(batch) < CHATS_PAGE or old:
+        with conn:
+            for chat in batch:
+                chat_id = str(chat.get("id") or chat.get("chatId") or chat.get("chat_id") or "")
+                if not chat_id:
+                    continue
+                name = chat.get("name") or chat.get("title") or chat.get("chat_name")
+                if not verify_only:
+                    region.save_chat(conn, source, chat_id, name, _chat_link(source, chat))
+                is_group = _is_group(source, chat)
+                last = _ts(chat.get("last_timestamp") or chat.get("last_time") or chat.get("timestamp"))
+                if is_group:
+                    if verify_only or region.is_excluded(conn, source, chat_id, name):
+                        continue
+                    since, checked = cursors.get(chat_id, (bootstrap, 0))
+                    if last is not None:
+                        if last < since - 300:
+                            continue
+                        if checked and last <= since and (now - checked < CHAT_RECHECK_SECONDS or now - last > 3600):
+                            continue
+                else:
+                    if source not in config.VERIFY_CHANNELS or not _verify_pending(conn):
+                        continue
+                    since = cursor
+                    if last is not None and last < since - 300:
+                        continue
+                chats[chat_id] = (chat, name, since, is_group)
+        if len(batch) < CHATS_PAGE:
             break
 
     added = received = 0
     newest = cursor
-    for c in chats:
-        chat_id = str(c.get("id") or c.get("chatId") or c.get("chat_id") or "")
-        chat_name = c.get("name") or c.get("title") or c.get("chat_name")
-        if not chat_id:
-            continue
-        if not c.get("_personal") and region.is_excluded(conn, source, chat_id, chat_name):
-            continue   # чат отключён или другого города — сообщения даже не скачиваем
+    for chat_id, (chat, name, since, is_group) in chats.items():
         if time.time() - _dead_chats.get((profile, chat_id), 0) < DEAD_CHAT_S:
-            continue   # 26.10: чат недавно ответил «peer not found» — номер в нём больше не состоит
-        for page in range(MAX_PAGES):
-            params = {"profile_id": profile_id, "chat_id": chat_id, "limit": CHAT_PAGE,
-                      "offset": page * CHAT_PAGE, "date": _since(cursor), "order": "desc", "mark_all": "false"}
-            db.flush(conn)
-            payload = _call(profile, f"{PREFIX[source]}/messages/get", params, token, chat=chat_id)
-            if payload is None:
-                break
-            batch = _list(payload, ("messages", "data", "result"))
-            if batch:
-                _show_fields(profile, "сообщение", batch[0])
-            fresh = [m for m in batch if _fresh(m, cursor)]
-            received += len(fresh)
-            for m in fresh:
-                if c.get("_personal") and not m.get("_chat_phone"):   # номер собеседника может быть только у чата
-                    m = {**m, "_chat_phone": _chat_phone(c)}
-                ok, ts = _store(conn, source, profile_id, m, chat_id=chat_id, chat_name=chat_name,
-                                group=not c.get("_personal"))
-                added += ok
-                newest = max(newest, ts or 0)
-            if len(batch) < CHAT_PAGE or len(fresh) < len(batch):
-                break
+            continue
+        if is_group and chat_id not in cursors:
+            with conn:
+                conn.execute("INSERT OR IGNORE INTO wappi_chat_cursors VALUES (?,?,?,0)", (profile, chat_id, since))
+        got, read, last, complete = _poll_messages(conn, profile, source, profile_id, token, since,
+                                                  chat_id=chat_id, chat_name=name, personal=None if is_group else chat)
+        added += got
+        received += read
+        newest = max(newest, last)
+        if is_group and complete:
+            with conn:
+                conn.execute("""UPDATE wappi_chat_cursors SET cursor=MAX(cursor,?),checked_at=?
+                                WHERE profile=? AND chat_id=?""", (last, now, profile, chat_id))
+        if complete:
+            chat_errors.pop(f"{profile}:{chat_id}", None)
         time.sleep(0.2)  # бережно к Wappi
     return added, received, newest
 

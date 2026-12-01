@@ -14,7 +14,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from . import applet, config, db, dup_learning, geo, offers, rules
+from . import applet, config, db, dup_learning, geo, offers, phonegroups, rules
 from .branding import partner_text
 from .dedupe import (
     _close, _house_eq, has_price_notice, latest_version_send, price_revision_key, strip_price_notices, text_twin,
@@ -373,6 +373,10 @@ def _merge_photos(keep, drop) -> list[str]:
 
 def _merge_repeat(conn, pid, keep, drop, user_id):
     from . import repeat_refs
+    if _excluded_family_join(conn, [keep["id"]], [drop["id"]], repeat=True, only_manual=True):
+        return {"ok": False, "error": "У версий есть ручное решение оставить их раздельно."}
+    if not user_id and (offers.group_conflict(keep, drop) or _different_owners(keep, drop)):
+        return {"ok": False, "error": "Версии содержат разные признаки объекта или разных владельцев."}
     try:
         added = _merge_photos(keep, drop)
     except OSError:
@@ -1201,10 +1205,13 @@ def _queue_data(conn: sqlite3.Connection, covered: str, reviewer_id, training, b
         AND NOT {_PRICE_OK}""").fetchone()[0]
     price_auto = conn.execute("""SELECT COUNT(*) FROM dup_pairs
                                  WHERE kind='auto_price_revision' AND status='repeat'""").fetchone()[0]
-    auto_ai, recent_ai = conn.execute("""SELECT COUNT(*), COUNT(CASE WHEN decided_at>=? THEN 1 END)
+    by_action = conn.execute("""SELECT status,COUNT(*),COUNT(CASE WHEN decided_at>=? THEN 1 END)
         FROM dup_pairs WHERE status IN ('repeat','diff','market','linked')
-        AND COALESCE(user_id,0)=0 AND CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied')=1 END""",
-        (int(time.time()) - 3600,)).fetchone()
+        AND COALESCE(user_id,0)=0 AND CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied')=1 END GROUP BY status""",
+        (int(time.time()) - 3600,)).fetchall()
+    auto_by_action = {status: n for status, n, _ in by_action}
+    auto_ai = sum(auto_by_action.values())
+    recent_ai = sum(recent for _, _, recent in by_action)
     return {"phone_groups": phonegroups.listing(conn), "counts": {"open": manual, "manual": manual - offer_open,
             "offers": offer_open,
             "price": price_open, "auto": counts.get("auto", 0),
@@ -1212,6 +1219,7 @@ def _queue_data(conn: sqlite3.Connection, covered: str, reviewer_id, training, b
             "price_scan_ready": db.get_state(conn, PRICE_REVISION_SCAN) is not None,
             "price_auto": price_auto,
             "ai_review": dup_learning.agreement(conn, reviewer_id), "ai_auto": auto_ai, "ai_recent": recent_ai,
+            "ai_by_action": auto_by_action,
             "stats": stats(conn, covered, background=background), "ai_enabled": bool(config.DEEPSEEK_API_KEY),
             "training": training, "price_excluded": price_excluded, "ai_waiting": waiting,
             "ai_retry_at": int(float(db.get_state(conn, _AI_RETRY_AT, "0"))),
@@ -2080,9 +2088,10 @@ def _model_property_proof(cards, evidence, cited_addresses) -> bool:
     return len(set(details.values())) >= 2
 
 
-def _excluded_family_join(conn, left_ids, right_ids, *, repeat: bool) -> bool:
+def _excluded_family_join(conn, left_ids, right_ids, *, repeat: bool, only_manual: bool = False) -> bool:
     left, right = ",".join("?" for _ in left_ids), ",".join("?" for _ in right_ids)
     blocked = "('diff','split','market')" if repeat else "('diff','split')"
+    manual = "AND (p.status='split' OR COALESCE(p.user_id,0)>0)" if only_manual else ""
     return conn.execute(f"""WITH RECURSIVE l(id) AS (
             SELECT id FROM listings WHERE id IN ({left})
             UNION SELECT x.id FROM listings x JOIN l ON x.merged_into=l.id WHERE x.hidden_reason=?
@@ -2091,7 +2100,7 @@ def _excluded_family_join(conn, left_ids, right_ids, *, repeat: bool) -> bool:
             UNION SELECT x.id FROM listings x JOIN r ON x.merged_into=r.id WHERE x.hidden_reason=?
         )
         SELECT 1 FROM dup_pairs p JOIN l JOIN r ON p.a=MIN(l.id,r.id) AND p.b=MAX(l.id,r.id)
-        WHERE p.status IN {blocked} LIMIT 1""",
+        WHERE p.status IN {blocked} {manual} LIMIT 1""",
         (*left_ids, offers.MERGED_REPEAT, *right_ids, offers.MERGED_REPEAT)).fetchone() is not None
 
 
@@ -2503,27 +2512,70 @@ def _save_ai_decision(conn, pid, ai, reason):
     return {"ok": True, "ai": ai, "applied": not reason, "status": verdict}
 
 
+def _trusted_join_reason(conn, cards, verdict) -> str | None:
+    if verdict not in offers.LINK_STATUSES:
+        return None
+    a, b = cards
+    if offers.group_conflict(a, b):
+        return "Адрес, номер квартиры или другие явные характеристики противоречат совпадению."
+    ids = (a["id"], b["id"])
+    if _excluded_family_join(conn, [ids[0]], [ids[1]], repeat=verdict == "repeat", only_manual=True):
+        return "Связь противоречит ручному решению по одной из версий."
+    linked = conn.execute(f"SELECT 1 FROM dup_pairs WHERE status IN {offers.LINK_TYPES} "
+                          "AND (a IN (?,?) OR b IN (?,?)) LIMIT 1", (*ids, *ids)).fetchone()
+    if not linked and not any(offers._photo_keys(card["photos"]) for card in cards):
+        return None
+    groups = offers.groups(conn)
+    left, right = groups.get(ids[0], (a,)), groups.get(ids[1], (b,))
+    if left is right:
+        return None
+    if _excluded_family_join(conn, [r["id"] for r in left], [r["id"] for r in right], repeat=False, only_manual=True):
+        return "У предложений этих групп есть ручное решение «Разные объекты»."
+    if any(offers.group_conflict(x, y) for x in left for y in right):
+        return "Совпадению противоречат характеристики связанного предложения."
+    return None
+
+
 def _apply_trusted_review(conn, pair, cards, ai, answers) -> dict:
     """Сохраняет вывод DeepSeek по текущим данным и применяет его к выдаче."""
     pid = pair["id"]
     ai["background_review_version"] = _BACKGROUND_REVIEW_VERSION
     reason = _model_hold(ai)
+    verdict = ai.get("verdict")
+    if not reason and verdict in offers.LINK_STATUSES:
+        phonegroups.refresh(conn)
+        agents = [offers.agent_key(card) for card in cards]
+        same_agent = _review_same_agent(*agents, shared_phone=_shared_review_phone(cards))
+        start_verdict = verdict
+        if same_agent is True and not _different_owners(*cards):
+            verdict = "repeat"
+        elif verdict == "repeat":
+            verdict = "market" if same_agent is False or _different_owners(*cards) else "linked"
+        if verdict != start_verdict:
+            ai.setdefault("model_verdict", start_verdict)
+            ai["verdict"] = verdict
+        reason = _trusted_join_reason(conn, cards, verdict)
     if reason:
         ai.update(applied=False, manual_reason=reason)
         conn.execute("UPDATE dup_pairs SET ai=?,learning_slot=2 WHERE id=?",
                      (json.dumps(ai, ensure_ascii=False), pid))
         return {"ok": True, "ai": ai, "applied": False, "status": "open", "answers": answers}
 
-    verdict = ai["verdict"]
     result = {"ok": True, "status": verdict, "applied": True, "answers": answers}
     kind = pair["kind"]
     if verdict == "repeat":
         rows = conn.execute("SELECT * FROM listings WHERE id IN (?,?)", (pair["a"], pair["b"])).fetchall()
         (_, drop), (published, keep) = _versions_by_publication(conn, rows)
-        saved = _merge_repeat(conn, pid, keep, drop, 0)
-        if not saved["ok"]:
-            return {**saved, "retryable_write": True}
-        result.update(saved)
+        protected = any(map(_protected_repeat, rows))
+        if protected:
+            # В выдаче одна версия. Обе исходные карточки остаются с данными и ссылками своих источников.
+            conn.execute("UPDATE dup_pairs SET keep_id=?,drop_id=NULL,undo=NULL WHERE id=?", (keep["id"], pid))
+            result["keep_id"] = keep["id"]
+        else:
+            saved = _merge_repeat(conn, pid, keep, drop, 0)
+            if not saved["ok"]:
+                return {**saved, "retryable_write": True}
+            result.update(saved)
         ai.update(keep_id=keep["id"], keep_version_ts=published)
         if keep["price"] != drop["price"] and _price_only_change(cards, ai):
             kind = "auto_price_revision"
@@ -2589,6 +2641,54 @@ def _saved_review_cards(conn, pair, ai):
     if all(card and card["is_active"] for card in cards) and ai.get("signature") == _ai_signature(cards):
         return cards
     return None
+
+
+def review_history(conn, limit=2, budget_s=12.0) -> dict:
+    """Кандидаты одноразового прохода. Применяет только подтверждённые связи."""
+    from . import llm
+
+    if not llm.available() or _retry_pause(conn) or time.time() < int(db.get_state(conn, "offer_history_retry_at", "0")):
+        return {}
+    pending = conn.execute("""SELECT * FROM dup_pairs WHERE status='history_pending' ORDER BY id LIMIT ?""",
+                           (limit,)).fetchall()
+    if not pending:
+        return {}
+    out = {"checked": 0, "applied": 0, "skipped": 0}
+    deadline = time.monotonic() + budget_s
+    for pair in pending:
+        if time.monotonic() >= deadline:
+            break
+        pid = pair["id"]
+        cards = [_card(conn, pair[field]) for field in ("a", "b")]
+        ai = None
+        if all(card and card["is_active"] for card in cards) and not offers.review_price_gap(*cards):
+            signature = _ai_signature(cards)
+            db.flush(conn)
+            try:
+                ai = _model_review(conn, cards, signature, pair_id=pid, answers=[])
+            except llm.LLMError:
+                db.set_state(conn, "offer_history_retry_at", str(int(time.time()) + 60))
+                break
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT * FROM dup_pairs WHERE id=? AND status='history_pending'", (pid,)).fetchone()
+            if not current or current["user_id"]:
+                continue
+            out["checked"] += 1
+            fresh = _saved_review_cards(conn, current, ai) if ai else None
+            if ai and fresh and ai["verdict"] in offers.LINK_STATUSES and _model_hold(ai) is None:
+                result = _apply_trusted_review(conn, current, fresh, ai, [])
+                if result.get("retryable_write"):
+                    continue
+                if result.get("applied"):
+                    out["applied"] += 1
+                    continue
+            if ai:
+                ai["applied"] = False
+            conn.execute("UPDATE dup_pairs SET status='history_skipped',ai=?,decided_at=? WHERE id=?",
+                         (json.dumps(ai, ensure_ascii=False) if ai else None, int(time.time()), pid))
+            out["skipped"] += 1
+    return out
 
 
 def _check_unconfirmed(conn, pid):

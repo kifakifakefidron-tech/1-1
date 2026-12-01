@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import logging
@@ -97,6 +98,28 @@ def parse_offer(o: ET.Element, skip_pictures: set[str] | frozenset = frozenset()
     return d if d["price"] else None
 
 
+def check_snapshot(conn, prefix: str, incoming: set[str], now: int) -> dict | None:
+    """Большое сокращение подтверждает повторная выгрузка с тем же набором позиций."""
+    key = f"feed_snapshot_guard:{prefix}"
+    previous = conn.execute("""SELECT COUNT(*) FROM listings
+                              WHERE source='feed' AND is_active=1 AND ext_id LIKE ?""", (prefix + "%",)).fetchone()[0]
+    count = len(incoming)
+    if not previous or count and (previous < 20 or count * 5 >= previous * 3):
+        with conn:
+            conn.execute("DELETE FROM state WHERE key=?", (key,))
+        return None
+    fingerprint = hashlib.sha256("\n".join(sorted(incoming)).encode()).hexdigest()
+    saved = json.loads(db.get_state(conn, key) or "{}")
+    first_seen = saved.get("first_seen", now) if saved.get("fingerprint") == fingerprint else now
+    if count and now - first_seen >= 1800:
+        return None
+    reason = "Выгрузка пуста" if not count else "Резко уменьшилось число позиций"
+    status = {"reason": reason, "previous": previous, "incoming": count, "first_seen": first_seen,
+              "fingerprint": fingerprint}
+    db.set_state(conn, key, json.dumps(status, ensure_ascii=False))
+    return {k: v for k, v in status.items() if k != "fingerprint"}
+
+
 def sync(conn: sqlite3.Connection, xml_bytes: bytes | None = None, now: int | None = None) -> dict:
     """Загрузить фид и обновить объекты СТРЕЛ. Возвращает счётчики."""
     now = int(now or time.time())
@@ -113,6 +136,9 @@ def sync(conn: sqlite3.Connection, xml_bytes: bytes | None = None, now: int | No
     parsed = [d for offer in offers if (d := parse_offer(offer, skip))]
     articles = Counter(d["article"] for d in parsed if d["article"])
     ids = {d["ext_id"] for d in parsed}
+    if issue := check_snapshot(conn, "feed:", ids, now):
+        log.warning("Снимок YML отложен: %s, %d из %d", issue["reason"], issue["incoming"], issue["previous"])
+        return {"offers": len(offers), "added": 0, "updated": 0, "hidden": 0, "deferred": issue}
     columns = "id, ext_id, price, lat, lon, geo_status, deal, deal_fixed, hidden_reason, price_fixed, price_wrong, photos"
     transferred = offer_groups.transferred_photos(conn)
     for d in parsed:
@@ -200,6 +226,7 @@ def sync(conn: sqlite3.Connection, xml_bytes: bytes | None = None, now: int | No
               AND f.article IN (SELECT article FROM listings WHERE source='feed' AND ext_id LIKE 'feed:%'
                                 AND is_active=1 GROUP BY article HAVING COUNT(*)=1)""",
                               (now, json.dumps([config.FEED_PHONE]))).rowcount
+    conn.execute("DELETE FROM state WHERE key='feed_snapshot_guard:feed:'")
     conn.commit()
     db.set_state(conn, "feed_synced", str(now))
     return {"offers": len(offers), "added": added, "updated": updated, "hidden": gone, "chat_offers_linked": linked}
@@ -215,9 +242,12 @@ def maybe_sync(conn: sqlite3.Connection) -> dict | None:
         last = 0
     if time.time() - last < config.FEED_HOURS * 3600:
         return None
+    now = int(time.time())
+    if now - int(db.get_state(conn, "feed_attempt_at") or 0) < 1800:
+        return None
+    db.set_state(conn, "feed_attempt_at", str(now))
     try:
         return sync(conn)
     except Exception as e:  # noqa: BLE001 — сбой фида не должен останавливать разбор чатов
         log.exception("Фид СТРЕЛ не загрузился")
-        db.set_state(conn, "feed_synced", str(int(time.time()) - config.FEED_HOURS * 3600 + 1800))
         return {"error": str(e)}

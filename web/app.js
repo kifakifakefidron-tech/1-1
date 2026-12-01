@@ -679,14 +679,15 @@
       loadedAt = data.now || Math.floor(Date.now() / 1000);
       hideNewPill();
     }
-    const count = favMode ? data.total : data.offer_total;
-    const unit = favMode ? plural(count, "объект", "объекта", "объектов") : plural(count, "предложение", "предложения", "предложений");
-    const countLabel = count ? `${num(count)} ${unit}` : "";
+    const count = data.total;
+    const countLabel = count ? `${num(count)} ${plural(count, "объект", "объекта", "объектов")}` : "";
+    const offersLabel = Number.isFinite(data.offer_total) && data.offer_total !== count
+      ? ` · ${num(data.offer_total)} ${plural(data.offer_total, "предложение", "предложения", "предложений")}` : "";
     $("sheetApply").textContent = countLabel ? `Показать ${countLabel}` : "Ничего не нашлось";
     $("count").innerHTML = favMode
       ? `Избранное: ${num(data.total)} <button type="button" class="link-btn" id="favExit">← ко всем объектам</button>
         <a class="link-btn" href="/picks">📁 Подборки для клиентов</a> <a class="link-btn" href="/planner">📅 Планер</a>${crmChips()}`
-      : esc(countLabel || "Ничего не нашлось")
+      : esc(countLabel ? countLabel + offersLabel : "Ничего не нашлось")
         + understoodHTML(data.understood);
     if (!append && data.understood && data.understood.deal && data.understood.deal !== state.deal) {   // «аренда 1к» — переключатель тоже на аренду
       state.deal = data.understood.deal;

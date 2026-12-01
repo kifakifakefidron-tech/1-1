@@ -424,6 +424,7 @@ def address_from_text(fragment: str) -> tuple[str | None, str | None]:
 def _llm_fragments(objs: list[dict], text: str, chunks: list[str]) -> list[str]:
     """Кусок текста каждого объекта по номерам строк из ответа нейросети."""
     lines = text.splitlines()
+    shared = set.intersection(*(set(rules.extract_phones(chunk)) for chunk in chunks)) if len(chunks) > 1 else set()
     out = []
     for i, obj in enumerate(objs):
         frag = ""
@@ -434,6 +435,8 @@ def _llm_fragments(objs: list[dict], text: str, chunks: list[str]) -> list[str]:
                 frag = "\n".join(lines[a - 1: b]).strip()
         if not frag:
             frag = chunks[i] if len(chunks) == len(objs) else text
+        if shared and len(objs) > 1 and not rules.extract_phones(frag):
+            frag += "\nТелефон: " + ", ".join(sorted(shared))
         out.append(frag)
     return out
 

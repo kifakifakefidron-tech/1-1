@@ -10,7 +10,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import config, dedupe, learning, llm, osmaddr, parser, phonegroups, rules, textnorm
+from . import config, db, dedupe, learning, llm, osmaddr, parser, phonegroups, rules, textnorm
 from .rules import TYPE_LABELS, rooms_mask
 from .textnorm import norm, words
 
@@ -686,21 +686,39 @@ def hide_deposits(conn: sqlite3.Connection) -> int:
 
 def add_message(conn: sqlite3.Connection, *, source: str, text: str, ts: int | None = None,
                 profile_id: str | None = None, chat_id: str | None = None, chat_name: str | None = None,
-                msg_id: str | None = None, sender: str | None = None, sender_name: str | None = None) -> int | None:
-    """Сохраняет сообщение. None — если такое уже есть."""
+                msg_id: str | None = None, sender: str | None = None, sender_name: str | None = None,
+                commit: bool = True, track_edits: bool = False) -> int | None:
+    """Сохраняет сообщение. None — этот идентификатор уже принят в том же чате."""
     ts = int(ts or time.time())
-    try:
-        cur = conn.execute(
-            """INSERT INTO messages (source, profile_id, chat_id, chat_name, msg_id, sender, sender_name, text, text_hash, ts)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (source, profile_id, chat_id, chat_name, msg_id or text_hash(text) + str(ts), sender, sender_name,
-             text, text_hash(text), ts),
-        )
+    digest = text_hash(text)
+    msg_id = msg_id or digest + str(ts)
+    sql = """INSERT INTO messages (source,profile_id,chat_id,chat_name,msg_id,sender,sender_name,text,text_hash,ts,revision_of)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,profile_id,msg_id) DO NOTHING"""
+    values = (sender, sender_name, text, digest, ts)
+    previous = None
+    if profile_id and chat_id:
+        scoped = db.scoped_message_id(profile_id, chat_id, msg_id)
+        # Ключ этого чата может оставаться в базе после очистки исходного сообщения другого чата.
+        found = conn.execute("""SELECT id,chat_id,msg_id,text_hash,ts FROM messages
+                               WHERE source=? AND profile_id=? AND msg_id IN (?,?)""",
+                             (source, profile_id, msg_id, scoped)).fetchall()
+        previous = next((r for r in found if (not r["chat_id"] or r["chat_id"] == chat_id)), None)
+        if previous is None and found:
+            msg_id = scoped
+    revision = None
+    if previous is not None:
+        if not track_edits or ts <= previous["ts"]:
+            return None
+        latest = conn.execute("SELECT text_hash,ts FROM messages WHERE revision_of=? ORDER BY ts DESC LIMIT 1",
+                              (previous["id"],)).fetchone() or previous
+        if ts <= latest["ts"] or digest == latest["text_hash"]:
+            return None
+        revision = previous["id"]
+        msg_id = db.scoped_message_id(profile_id, chat_id, msg_id, ts, digest)
+    cur = conn.execute(sql, (source, profile_id, chat_id, chat_name, msg_id, *values, revision))
+    if commit:
         conn.commit()
-        return cur.lastrowid
-    except sqlite3.IntegrityError:
-        conn.rollback()   # неудачная вставка оставляет открытую запись — иначе база занята для всех
-        return None
+    return cur.lastrowid if cur.rowcount else None
 
 
 def process_message(conn: sqlite3.Connection, message_id: int, use_llm: bool | None = None) -> dict:
@@ -729,13 +747,17 @@ def process_message(conn: sqlite3.Connection, message_id: int, use_llm: bool | N
     ).fetchone()
     if prev is not None and prev["sender"] != m["sender"]:
         previous = rules.contact_phone(prev["sender"])
-        if sender and previous:
+        if sender or previous:
             phonegroups.refresh(conn)
-            if phonegroups.canon(sender) != phonegroups.canon(previous) and not rules.find_phones(m["text"]):
-                prev = None
+            if (phonegroups.canon(sender) != phonegroups.canon(previous)
+                    and ((prev["objects"] or 0) > 1 or not rules.find_phones(m["text"]))):
+                prev = conn.execute("""SELECT id,kind,objects,sender FROM messages
+                    WHERE text_hash=? AND status='done' AND id!=? AND sender IS ? ORDER BY id DESC LIMIT 1""",
+                                    (m["text_hash"], m["id"], m["sender"])).fetchone()
     listing_ids = []
     if prev is not None and prev["kind"] == "listing" and not (sender or rules.find_phones(m["text"])):
-        conn.execute("UPDATE messages SET status='done',kind='listing',objects=? WHERE id=?", (prev["objects"], m["id"]))
+        conn.execute("""UPDATE messages SET status='done',kind='listing',objects=?,published_objects=0,
+                         no_contact_objects=? WHERE id=?""", (prev["objects"], prev["objects"], m["id"]))
         conn.commit()
         return {"status": "done", "kind": "listing", "results": [{"listing_id": 0, "match": "no_contact"}]}
     if prev is not None:
@@ -761,8 +783,9 @@ def process_message(conn: sqlite3.Connection, message_id: int, use_llm: bool | N
             conn.execute(
                 "INSERT INTO listing_events (listing_id, message_id, ts, match) VALUES (?,?,?, 'repost')",
                 (lid, m["id"], m["ts"]))
-        conn.execute("UPDATE messages SET status='done', kind=?, objects=? WHERE id=?",
-                     (prev["kind"], len(listing_ids), m["id"]))
+        n = len(listing_ids)
+        conn.execute("""UPDATE messages SET status='done',kind=?,objects=?,published_objects=?,no_contact_objects=0
+                         WHERE id=?""", (prev["kind"], n, n, m["id"]))
         if prev["kind"] == "request":
             from . import buyers
             buyers.save(conn, m)
@@ -782,11 +805,21 @@ def process_message(conn: sqlite3.Connection, message_id: int, use_llm: bool | N
         conn.commit()
         return {"status": "error", "error": str(e)}
 
+    # Пока DeepSeek отвечал, администратор мог остановить или удалить это сообщение.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    current = conn.execute("SELECT status,text_hash FROM messages WHERE id=?", (message_id,)).fetchone()
+    if current is None or current["status"] != m["status"] or current["text_hash"] != m["text_hash"]:
+        conn.rollback()
+        return {"status": "changed"}
     results = []
     for o in objects:
         lid, why = save_object(conn, o, m["id"], m["ts"])
         results.append({"listing_id": lid, "match": why})
-    conn.execute("UPDATE messages SET status='done', kind=?, objects=? WHERE id=?", (kind, len(objects), m["id"]))
+    published = sum(r["listing_id"] > 0 and r["match"] != "banned" for r in results)
+    without_contact = sum(r["match"] == "no_contact" for r in results)
+    conn.execute("""UPDATE messages SET status='done',kind=?,objects=?,published_objects=?,no_contact_objects=?
+                     WHERE id=?""", (kind, len(objects), published, without_contact, m["id"]))
     if kind == "request":   # «куплю/ищу» — в ленту запросов покупателей
         from . import buyers
         buyers.save(conn, m)
@@ -805,22 +838,32 @@ def requeue_failed_llm_import(conn: sqlite3.Connection, now: int | None = None) 
 
 
 def process_pending(conn: sqlite3.Connection, limit: int = 200, use_llm: bool | None = None,
-                    budget_s: float | None = None, now: int | None = None) -> int:
-    """Разобрать очередь: сначала самые свежие сообщения. budget_s — не дольше стольких
-    секунд за раз, чтобы большая очередь (первый запуск) не задерживала новые сообщения."""
+                    budget_s: float | None = None, now: int | None = None, *, catch_up: bool = False) -> int:
+    """Обрабатывает свежие сообщения, в фоне отдавая одну из пяти позиций старой очереди."""
     now = int(now or time.time())
     # Старше STALE_DAYS — объект всё равно сразу ушёл бы в архив; не тратим нейросеть
-    conn.execute("UPDATE messages SET status='skipped' WHERE status='new' AND ts < ?",
-                 (now - config.STALE_DAYS * 86400,))
-    conn.commit()
+    expiry = now - config.STALE_DAYS * 86400
+    if conn.execute("SELECT 1 FROM messages WHERE status='new' AND ts<? LIMIT 1", (expiry,)).fetchone():
+        conn.execute("UPDATE messages SET status='skipped',kind='expired' WHERE status='new' AND ts<?", (expiry,))
+        conn.commit()
     started = time.monotonic()
-    ids = [r["id"] for r in conn.execute(
+    recent = [r["id"] for r in conn.execute(
         "SELECT id FROM messages WHERE status='new' ORDER BY ts DESC, id DESC LIMIT ?", (limit,))]
+    old = [r["id"] for r in conn.execute("""SELECT id FROM messages WHERE status='new' AND ts<?
+                            ORDER BY ts,id LIMIT ?""", (now - 900, limit // 5))] if catch_up else []
+    old_ids = set(old)
+    recent = [i for i in recent if i not in old_ids]
+    ids = []
+    for at, lid in enumerate(old):
+        ids.extend(recent[at * 4:(at + 1) * 4])
+        ids.append(lid)
+    ids.extend(recent[len(old) * 4:])
     done = 0
-    for i in ids:
+    for i in ids[:limit]:
         process_message(conn, i, use_llm=use_llm)
         done += 1
-        time.sleep(0.01)  # уступаем процессор сайту, пока разбираем большую очередь
+        if done % 25 == 0:
+            time.sleep(0.015)
         if budget_s is not None and time.monotonic() - started > budget_s:
             break
     return done

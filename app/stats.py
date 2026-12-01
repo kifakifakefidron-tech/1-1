@@ -2,6 +2,7 @@
 качество разбора, пользователи и их действия. Только чтение. Сутки — по Москве/Краснодару (UTC+3)."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import statistics
 import time
@@ -29,6 +30,39 @@ def _recheck(conn) -> dict | None:
 
 def day_start(now: int) -> int:
     return (now + TZ) // 86400 * 86400 - TZ
+
+
+def pipeline(conn: sqlite3.Connection, now: int) -> dict:
+    """Задержка очереди и исход обработки входящих сообщений за сутки."""
+    sources = {s: {"source": s, "received": 0, "done": 0, "rejected": 0, "errors": 0,
+                   "matched": 0, "without_contact": 0, "waiting": 0, "oldest_minutes": 0}
+               for s in ("wa", "tg", "max")}
+    for row in conn.execute("""SELECT source,COUNT(*) AS received,SUM(status='done') AS done,
+        SUM(status='skipped') AS rejected,SUM(status='error') AS errors,
+        COALESCE(SUM(published_objects),0) AS matched,COALESCE(SUM(no_contact_objects),0) AS without_contact
+        FROM messages WHERE ts>=? AND source IN ('wa','tg','max') GROUP BY source""", (now - 86400,)):
+        sources[row["source"]].update(dict(row))
+    for source, waiting, oldest in conn.execute("""SELECT source,COUNT(*),MIN(ts)
+        FROM messages WHERE status='new' AND source IN ('wa','tg','max') GROUP BY source"""):
+        sources[source].update(waiting=waiting, oldest_minutes=max(0, (now - oldest) // 60))
+    skipped = {kind or "other": n for kind, n in conn.execute("""SELECT kind,COUNT(*) FROM messages
+        WHERE ts>=? AND status='skipped' AND source IN ('wa','tg','max') GROUP BY kind""", (now - 86400,))}
+    parser = json.loads(db.get_state(conn, "pipeline_parser") or "{}")
+    collector = json.loads(db.get_state(conn, "pipeline_collector") or "{}")
+    imports = {}
+    for title, prefix in (("YML", "feed:"), ("CSV", "appletv:")):
+        issue = json.loads(db.get_state(conn, f"feed_snapshot_guard:{prefix}") or "{}")
+        if issue:
+            imports[title] = {k: issue[k] for k in ("reason", "previous", "incoming")}
+    from . import offer_scan
+    history = {
+        "waiting": conn.execute("SELECT COUNT(*) FROM dup_pairs WHERE status='history_pending'").fetchone()[0],
+        "skipped": conn.execute("SELECT COUNT(*) FROM dup_pairs WHERE status='history_skipped'").fetchone()[0],
+        "scanning": int(db.get_state(conn, offer_scan._CURSOR, "0")) < int(db.get_state(conn, offer_scan._HISTORY_END, "0")),
+    }
+    return {"sources": list(sources.values()), "skipped": skipped, "imports": imports,
+            "collector_at": collector.get("ts"), "parser_at": parser.get("ts"),
+            "unavailable_chats": collector.get("unavailable_chats", 0), "history": history}
 
 
 def collect(conn: sqlite3.Connection, now: int | None = None) -> dict:

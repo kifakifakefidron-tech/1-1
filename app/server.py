@@ -657,7 +657,7 @@ def _gone_reason(row) -> dict:
 
 
 def api_listing(request: Request, body: dict | None = None):
-    from . import applet, offers
+    from . import applet, offers, properties
     conn = db.get()
     lid = int(request.path_params["id"])
     user = current_user(request)
@@ -694,6 +694,8 @@ def api_listing(request: Request, body: dict | None = None):
         if d.get("fragment"):
             d["fragment"] = parser.strip_phones(d["fragment"])
     d.update(listing_video.fields(row))
+    if pid := properties.ids_for(conn, [lid]).get(lid):
+        d["property_id"] = pid
     if not row["is_active"]:   # 24.10l: почему снят — честно (раньше любая причина выглядела как «продан»)
         d["gone"] = _gone_reason(row)
         mid = row["merged_into"] if "merged_into" in row.keys() else None
@@ -787,6 +789,11 @@ def _raw_phones(conn, lid: int) -> list[str]:
 
 
 def api_facets(request: Request, body: dict | None = None):
+    hider = _hider(request)
+    if hider:
+        qr = query_from(request)
+        qr.hide_user = hider
+        return JSONResponse(search.facets(db.get(), qr, int(time.time())))
     return _cached(request, lambda: search.facets(db.get(), query_from(request), int(time.time())), ttl=60)
 
 
@@ -1420,8 +1427,12 @@ def api_admin_overview(request: Request, body: dict | None = None):
     p0_report = (json.loads(db.get_state(conn, "p0_report") or "null") or {}) | {
         "prices": prices["mismatch"], "price_examples": prices["examples"],
     }
+    catalog = search.catalog_counts(conn, now)
     return JSONResponse({
         "listings": one(f"SELECT COUNT(*) FROM listings l WHERE {_VISIBLE}"),
+        "property_total": catalog["sale"] + catalog["rent"],
+        "offer_total": catalog["sale_offers"] + catalog["rent_offers"],
+        "pipeline": stats.pipeline(conn, now),
         "life": __import__("app.lifecheck", fromlist=["report"]).report(conn, now),
         "own_match": json.loads(db.get_state(conn, "own_match_report") or "null"),
         "agent_consent": __import__("app.consent", fromlist=["overview"]).overview(conn),   # 19.10: доля подтвердивших агентов
@@ -3233,9 +3244,9 @@ def api_client_action(request: Request, body: dict | None = None):
         qr = clients.query_for(c, user["id"], size=60, page=page, sort=sort, since=_num(qp.get("since"), int),
                                with_photo=qp.get("photo") == "1", budget_near=target,
                                **({"not_first": True} if qp.get("not_first") == "1" else {}))
-        res = search.search(conn, qr, int(time.time()), True)
+        res = search.search(conn, qr, int(time.time()), True, group_offers=True)
         # уже связанные с клиентом и «не подходит» в подбор не попадают — счётчик честный
-        return JSONResponse({"items": res["items"], "total": res.get("total"), "linked": len(d["items"]),
+        return JSONResponse({"items": res["items"], "total": res.get("total"), "linked": len(d["items"]), "offer_total": res["offer_total"],
                              "hidden": d["hidden"], "more": page * 60 < (res.get("total") or 0), "page": page})
     if what == "publish":   # 19.10: запрос клиента — всем подписчикам (без имени и номера клиента, с контактом агента)
         d = clients.detail(conn, user["id"], cid)

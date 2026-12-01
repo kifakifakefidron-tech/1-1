@@ -50,11 +50,34 @@ def caption(m: dict) -> str:
 
 
 def remember(conn: sqlite3.Connection, source: str, profile_id: str, chat_id: str, sender: str | None,
-             msg_id: str, ts: int | None) -> None:
+             msg_id: str, ts: int | None, *, caption_id: int | None = None) -> None:
     if not msg_id or not chat_id:
         return
-    conn.execute("""INSERT OR IGNORE INTO chat_media (source, profile_id, chat_id, sender, msg_id, ts, status)
-                    VALUES (?,?,?,?,?,?, 'new')""", (source, profile_id, chat_id, sender, msg_id, ts or int(time.time())))
+    scoped = db.scoped_message_id(profile_id, chat_id, msg_id)
+    rows = conn.execute("""SELECT id,profile_id,chat_id,msg_id FROM chat_media WHERE source=? AND msg_id IN (?,?)""",
+                        (source, msg_id, scoped)).fetchall()
+    for row in rows:
+        if row["msg_id"] == scoped or (row["chat_id"] == chat_id and row["profile_id"] == profile_id):
+            if caption_id:
+                conn.execute("""UPDATE chat_media SET caption_id=?, ts=MAX(ts,?),
+                                status=CASE WHEN status='skip' AND listing_id IS NULL THEN 'new' ELSE status END
+                                WHERE id=?""", (caption_id, ts or int(time.time()), row["id"]))
+            return
+    conn.execute("""INSERT INTO chat_media (source,profile_id,chat_id,sender,msg_id,ts,status,caption_id)
+                    VALUES (?,?,?,?,?,?,'new',?) ON CONFLICT(source,msg_id) DO NOTHING""",
+                 (source, profile_id, chat_id, sender, scoped if rows else msg_id, ts or int(time.time()), caption_id))
+
+
+def _caption(conn, r):
+    if r["caption_id"] is not None:
+        if row := conn.execute("SELECT id,status,kind,objects FROM messages WHERE id=?", (r["caption_id"],)).fetchone():
+            return row
+    provider_id = db.provider_message_id(r["msg_id"])
+    scoped = db.scoped_message_id(r["profile_id"], r["chat_id"], provider_id)
+    return conn.execute("""SELECT id, status, kind, objects FROM messages
+        WHERE source=? AND chat_id=? AND msg_id IN (?,?) AND (profile_id=? OR profile_id IS NULL)
+        ORDER BY profile_id IS NULL, id DESC LIMIT 1""",
+                        (r["source"], r["chat_id"], provider_id, scoped, r["profile_id"])).fetchone()
 
 
 def _listing_for(conn: sqlite3.Connection, r) -> tuple[str, int | None]:
@@ -64,15 +87,32 @@ def _listing_for(conn: sqlite3.Connection, r) -> tuple[str, int | None]:
     текст — никакое фото не подгружается»). Поэтому фото берём ТОЛЬКО:
       * если текст объявления — подпись к этой самой картинке (сообщение с тем же msg_id).
     Картинки без подписи (в том числе остальные фото альбома) и отдельное текстовое сообщение — не связываем."""
-    m = conn.execute("SELECT id, ts FROM messages WHERE source = ? AND msg_id = ?", (r["source"], r["msg_id"])).fetchone()
+    m = _caption(conn, r)
     if m is None:   # подпись к фото сохраняется тем же опросом — подождём чуть-чуть, потом — «сирота»
         return ("wait", None) if time.time() - r["ts"] < 120 else ("skip", None)
+    if m["status"] == "new":
+        return "wait", None
+    if m["kind"] == "listing" and (m["objects"] or 0) > 1:
+        return "skip", None   # даже если из нескольких объектов удалось опубликовать только один
     lids = [x[0] for x in conn.execute("SELECT DISTINCT listing_id FROM listing_events WHERE message_id = ?", (m["id"],))]
     if len(lids) == 1:
         return "ok", lids[0]
     if len(lids) > 1:
         return "skip", None   # портянка: несколько объектов в одном сообщении — чьё фото, непонятно
     return ("wait", None) if time.time() - r["ts"] < WAIT_TEXT else ("skip", None)
+
+
+def recover_pending_captions(conn) -> int:
+    """Однажды вернуть недавние фото, пропущенные старым таймером очереди."""
+    if db.get_state(conn, "media_pending_caption_v1"):
+        return 0
+    rows = conn.execute("""SELECT * FROM chat_media WHERE status='skip' AND listing_id IS NULL AND ts>=?""",
+                        (int(time.time()) - KEEP,)).fetchall()
+    restore = [(row["id"],) for row in rows if _caption(conn, row) and _listing_for(conn, row)[0] != "skip"]
+    with conn:
+        conn.executemany("UPDATE chat_media SET status='new' WHERE id=? AND status='skip'", restore)
+    db.set_state(conn, "media_pending_caption_v1", "1")
+    return len(restore)
 
 
 def strict_cleanup(conn: sqlite3.Connection) -> dict | None:
@@ -138,8 +178,10 @@ def _download(r) -> bytes | None:
     token = config.WAPPI_TOKENS.get(r["source"])
     if not token:
         return None
-    payload = wappi._call(profile, f"{wappi.PREFIX[r['source']]}/message/media/download",
-                          {"profile_id": r["profile_id"], "message_id": r["msg_id"]}, token)
+    params = {"profile_id": r["profile_id"], "message_id": db.provider_message_id(r["msg_id"])}
+    if r["source"] == "tg":
+        params["recipient"] = r["chat_id"]
+    payload = wappi._call(profile, f"{wappi.PREFIX[r['source']]}/message/media/download", params, token)
     link = (payload or {}).get("file_link") if isinstance(payload, dict) else None
     return _fetch(link) if link else None
 
@@ -151,13 +193,17 @@ def _fetch(link: str) -> bytes | None:
     return raw if len(raw) <= MAX_BYTES else None
 
 
-def attach(conn: sqlite3.Connection, limit: int = 15) -> dict:
+def attach(conn: sqlite3.Connection, limit: int = 15, budget_s: float = 12) -> dict:
     """Привязать и скачать новые фото (не больше limit за раз)."""
     out = {"photos": 0, "skipped": 0}
-    rows = conn.execute("""SELECT * FROM chat_media WHERE status = 'new' AND ts > ? ORDER BY ts ASC, id ASC LIMIT 300""",
+    rows = conn.execute("""SELECT cm.* FROM chat_media cm WHERE status='new' AND ts>?
+        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id=cm.caption_id AND m.status='new')
+        ORDER BY ts DESC,id DESC LIMIT 600""",
                         (int(time.time()) - KEEP,)).fetchall()
+    deadline = time.monotonic() + budget_s
+    attempted = 0
     for r in rows:
-        if out["photos"] >= limit:
+        if attempted >= limit or time.monotonic() >= deadline:
             break
         state, lid = _listing_for(conn, r)
         if state == "wait":
@@ -168,10 +214,11 @@ def attach(conn: sqlite3.Connection, limit: int = 15) -> dict:
             continue
         row = conn.execute("SELECT photos, owner_user_id, source, is_active FROM listings WHERE id = ?", (lid,)).fetchone()
         photos = json.loads(row["photos"] or "[]") if row else []
-        if row is None or row["owner_user_id"] or row["source"] != "chat" or len(photos) >= CHAT_PHOTOS:
+        if row is None or not row["is_active"] or row["owner_user_id"] or row["source"] != "chat" or len(photos) >= CHAT_PHOTOS:
             conn.execute("UPDATE chat_media SET status = 'skip', listing_id = ? WHERE id = ?", (lid, r["id"]))
             continue
         db.flush(conn)   # не держать базу, пока качаем
+        attempted += 1
         try:
             raw = _download(r)
         except Exception as e:  # noqa: BLE001

@@ -440,7 +440,7 @@
     }
     $("dpStats").innerHTML = statsHTML(data.stats || []);
     $("dpAiStats").textContent = [
-      data.ai_enabled ? `Решения DeepSeek · ${n0(data.ai_auto)} применено · ${n0(data.ai_unconfirmed)} оставлено раздельно.` : "",
+      data.ai_enabled ? `Решения DeepSeek · ${n0(data.ai_auto)} применено · ${n0(data.ai_by_action?.repeat || 0)} объединено · ${n0((data.ai_by_action?.market || 0) + (data.ai_by_action?.linked || 0))} связано · ${n0(data.ai_by_action?.diff || 0)} разных объектов.` : "",
       `Автоматически обновлено цен ${n0(data.price_auto)}.`,
       data.price_excluded ? `Исключено из очереди ${n0(data.price_excluded)} пар с разницей цен от 400 000 ₽.` : "",
     ].filter(Boolean).join(" ");
