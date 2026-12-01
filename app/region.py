@@ -70,10 +70,15 @@ def chat_name(conn: sqlite3.Connection, source: str, chat_id: str | None) -> str
 def save_chat(conn: sqlite3.Connection, source: str, chat_id: str, name: str | None, link: str | None = None) -> None:
     if not chat_id or not name:
         return
+    foreign = int(is_foreign(name))
+    previous = conn.execute("SELECT name,foreign_place,link FROM chats WHERE source=? AND chat_id=?",
+                            (source, chat_id)).fetchone()
+    if previous and previous[0] == name and previous[1] == foreign and (link is None or previous[2] == link):
+        return
     conn.execute("""INSERT INTO chats (source, chat_id, name, foreign_place, link) VALUES (?,?,?,?,?)
                     ON CONFLICT(source, chat_id) DO UPDATE SET name = excluded.name,
                     foreign_place = excluded.foreign_place, link = COALESCE(excluded.link, chats.link)""",
-                 (source, chat_id, name, int(is_foreign(name)), link))
+                 (source, chat_id, name, foreign, link))
 
 
 def hide_foreign(conn: sqlite3.Connection) -> dict:

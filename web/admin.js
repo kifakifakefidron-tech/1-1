@@ -115,6 +115,7 @@
         <div style="overflow-x:auto"><table class="adm-bill-t"><thead><tr><th>Источник</th><th>Принято</th><th>Разобрано</th><th>Связано с карточками</th>
         <th>Объектов без контакта</th><th>Пропущено</th><th>Ошибки</th><th>В очереди</th><th>Возраст очереди</th></tr></thead><tbody>${pending}</tbody></table></div>
         <p>Сбор · ${day(o.pipeline.collector_at)} · Разбор · ${day(o.pipeline.parser_at)} · Недоступных чатов · ${o.pipeline.unavailable_chats}</p>
+        ${o.pipeline.collector_errors ? `<p>Профилей с ошибкой опроса · ${o.pipeline.collector_errors}</p>` : ""}
         ${o.pipeline.history?.scanning || o.pipeline.history?.waiting ? `<p>Сверка старого каталога идёт · ${o.pipeline.history.waiting} пар ждут DeepSeek</p>` : ""}
         ${rejected ? `<p>Причины пропуска · ${rejected}</p>` : ""}${imports ? `<ul>${imports}</ul>` : ""}</details>`);
     }

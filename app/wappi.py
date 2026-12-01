@@ -503,4 +503,15 @@ def poll_all(conn: sqlite3.Connection) -> int:
     errors.clear()
     if not config.WAPPI_PROFILES or not any(config.WAPPI_TOKENS.values()):
         return 0
-    return sum(poll_profile(conn, p) for p in config.WAPPI_PROFILES)
+    added = 0
+    for profile in config.WAPPI_PROFILES:
+        try:
+            added += poll_profile(conn, profile)
+        except sqlite3.OperationalError as error:
+            code = getattr(error, "sqlite_errorcode", 0) & 0xff
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            conn.rollback()
+            errors[profile] = "SQLite занята, профиль повторится в следующем цикле."
+            log.warning("Сбор %s: SQLite занята, опрашиваю следующий профиль", profile.partition(":")[0])
+    return added

@@ -1,7 +1,8 @@
 import json
+import sqlite3
 import time
 
-from app import config, db, dupreview, feed, ingest, llm, media, offers, properties, search, stats, wappi
+from app import config, db, dupreview, feed, ingest, llm, media, offers, properties, region, search, stats, wappi
 
 
 AD = "2-к квартира 54 м², 8/24 этаж, ул. Домбайская 59. Цена 6 800 000 руб. Звонить +79181234567."
@@ -48,6 +49,36 @@ def test_chat_cursor_does_not_skip_unavailable_group(conn, monkeypatch):
     assert wappi.poll_profile(conn, "tg:test") == 1
     assert {r[0] for r in conn.execute("SELECT chat_id FROM messages")} == {"busy", "delayed"}
     assert wappi.poll_profile(conn, "tg:test") == 0
+
+
+def test_wappi_continues_with_other_profiles_if_one_write_is_blocked(conn, monkeypatch):
+    monkeypatch.setattr(config, "WAPPI_PROFILES", ["tg:left", "max:right"])
+    monkeypatch.setattr(config, "WAPPI_TOKENS", {"tg": "test", "max": "test"})
+    monkeypatch.setattr(wappi, "errors", {})
+
+    def poll(connection, profile):
+        if profile == "tg:left":
+            connection.execute("INSERT INTO state VALUES ('uncommitted_cursor','1')")
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        db.set_state(connection, "successful_profile", profile)
+        return 2
+
+    monkeypatch.setattr(wappi, "poll_profile", poll)
+    assert wappi.poll_all(conn) == 2
+    assert set(wappi.errors) == {"tg:left"}
+    assert db.get_state(conn, "uncommitted_cursor") is None
+    assert db.get_state(conn, "successful_profile") == "max:right"
+
+
+def test_unchanged_chat_catalog_does_not_start_a_write(conn):
+    region.save_chat(conn, "tg", "chat", "Объявления Краснодара", "https://example.test/chats/1")
+    conn.commit()
+    region.save_chat(conn, "tg", "chat", "Объявления Краснодара")
+    assert not conn.in_transaction
+    region.save_chat(conn, "tg", "chat", "Объявления Краснодара", "https://example.test/chats/2")
+    assert conn.execute("SELECT link FROM chats WHERE chat_id='chat'").fetchone()[0].endswith("/2")
 
 
 def test_scoped_caption_survives_queue_and_provider_id_collision(conn, monkeypatch):

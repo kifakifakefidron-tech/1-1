@@ -70,7 +70,8 @@ def pipeline(conn: sqlite3.Connection, now: int) -> dict:
     }
     return {"sources": list(sources.values()), "skipped": skipped, "imports": imports,
             "collector_at": collector.get("ts"), "parser_at": parser.get("ts"),
-            "unavailable_chats": collector.get("unavailable_chats", 0), "history": history}
+            "unavailable_chats": collector.get("unavailable_chats", 0),
+            "collector_errors": len(collector.get("errors", {})), "history": history}
 
 
 def collect(conn: sqlite3.Connection, now: int | None = None) -> dict:
