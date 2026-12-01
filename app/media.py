@@ -74,7 +74,8 @@ def _caption(conn, r):
             return row
     provider_id = db.provider_message_id(r["msg_id"])
     scoped = db.scoped_message_id(r["profile_id"], r["chat_id"], provider_id)
-    return conn.execute("""SELECT id, status, kind, objects FROM messages
+    # По двум ключам читаем отдельные сообщения. Индекс чата перебирает его историю.
+    return conn.execute("""SELECT id, status, kind, objects FROM messages INDEXED BY ix_messages_msgid
         WHERE source=? AND chat_id=? AND msg_id IN (?,?) AND (profile_id=? OR profile_id IS NULL)
         ORDER BY profile_id IS NULL, id DESC LIMIT 1""",
                         (r["source"], r["chat_id"], provider_id, scoped, r["profile_id"])).fetchone()
