@@ -10,6 +10,7 @@
   const main = $("myMain");
   const TYPES = { flat: "Квартира", room: "Комната", house: "Дом", land: "Участок", commercial: "Коммерция" };
   const ROOMS = [[0, "Студия"], [1, "1"], [2, "2"], [3, "3"], [4, "4+"]];
+  const hotLabel = (hot) => hot === "drop" ? "Снижение" : hot === "market" ? "Горячее" : "";
   let data = null, meta = {}, complexes = [], tab = "all", waitTimer = 0, q = "";
   let pendingVideo, saving = false;  // undefined — без изменений, null — удалить, File — загрузить
   const plural = (n, a, b, c) => { const m = Math.abs(n) % 100, d = m % 10; return m > 10 && m < 20 ? c : d === 1 ? a : d > 1 && d < 5 ? b : c; };
@@ -72,8 +73,9 @@
     return LCard.html(o, {
       href: o.can_edit || (!data.access && !site) ? `/my/edit?id=${o.id}` : `/?open=${o.id}`,
       noPhoto: o.can_edit ? "Добавить фото" : "Фото у агента",
-      cls: "my4",
-      top: `<span class="lc-tag${site ? " gold" : ""}">${own ? "Добавлен вами" : site ? "С сайта" : "Из чатов"}</span>`,
+      cls: `my4${o.hot ? " hot" : ""}`,
+      top: `<span class="lc-tag${site ? " gold" : ""}">${own ? "Добавлен вами" : site ? "С сайта" : "Из чатов"}</span>
+        ${o.hot ? `<span class="lc-tag gold">${hotLabel(o.hot)}</span>` : ""}`,
       extra: statsHTML(o) + `<p class="lc-line">${ic("clock")}${esc(lifetime(o))}</p>`,
       meta: "",
       foot: `<div class="lc-acts">${o.can_edit ? `<a class="lc-btn main" href="/my/edit?id=${o.id}">${ic("edit")}Изменить</a>
@@ -151,7 +153,7 @@
   }
 
   // ════════════ /my/edit — новый объект или правка ════════════
-  let o = null, own = false, isNew = false;
+  let o = null, own = false, isNew = false, hotCheck = null;
   let pt = null, ptDirty = false, geoMap = null, geoMarker = null, leafletP = null;   // 10.11: точка на карте от агента
   function priceValue(x) {
     if (!x.price) return "";
@@ -199,6 +201,9 @@
             <div class="my-price"><input name="price" value="${esc(priceValue(o))}" inputmode="decimal" required placeholder="${deal === "rent" ? "35000" : "6,5"}" aria-label="Цена">
               <span id="myUnit">${deal === "rent" ? "₽ в месяц" : "млн ₽"}</span></div>
             <p class="my-hint" id="myPriceHint"></p>
+            ${own ? `<label class="my-hot-option"><input type="checkbox" name="hot_enabled" aria-describedby="myHotHint" ${o.hot_enabled !== false ? "checked" : ""}>
+              <span>Показывать рамку «Горячее», когда объект подходит</span></label>
+              <p class="my-hint" id="myHotHint" role="status"></p>` : ""}
           </section>
           <section class="my-sec"><h3><b>${own ? 5 : 2}</b>Описание</h3>
             <textarea name="description" rows="7" maxlength="3000" placeholder="Что важно: ремонт, мебель, документы, ипотека, обременения… Номер телефона писать не нужно — коллеги увидят ваш подтверждённый номер.">${esc(o.description || "")}</textarea>
@@ -332,7 +337,63 @@
   }
   function formVals() {
     const f = $("myForm");
-    return Object.fromEntries(new FormData(f).entries());
+    const values = Object.fromEntries(new FormData(f).entries());
+    if (f.elements.hot_enabled) values.hot_enabled = f.elements.hot_enabled.checked;
+    return values;
+  }
+  function paintHot(check) {
+    const { result, message, form } = check;
+    const label = hotLabel(result?.hot);
+    const shown = label && form.elements.hot_enabled.checked;
+    const badge = $("myHotBadge");
+    badge.hidden = !shown;
+    badge.textContent = shown ? label : "";
+    badge.classList.toggle("drop", result?.hot === "drop");
+    badge.closest(".my-prev-card").classList.toggle("hot", Boolean(shown));
+    const hint = $("myHotHint");
+    let text = message;
+    if (label) {
+      const reason = result.hot === "drop" ? "Подходит по снижению опубликованной цены за неделю."
+        : `Цена за м² на ${Math.abs(result.market_diff)}% ниже медианы по ${result.market_n} похожим объектам.`;
+      text = shown ? `${reason} В поиске будет рамка «${label}».` : `${reason} Включите рамку, чтобы показать её в поиске.`;
+    } else if (result?.market_diff != null) {
+      const diff = result.market_diff;
+      text = diff === 0 ? "Цена за м² совпадает с медианой. В поиске будет обычная рамка."
+        : `Цена за м² на ${Math.abs(diff)}% ${diff < 0 ? "ниже" : "выше"} медианы. В поиске будет обычная рамка.`;
+    }
+    if (hint.textContent !== text) hint.textContent = text;
+  }
+  function checkHot(v, price) {
+    const form = $("myForm");
+    const input = { id: o.id || null, type: v.type, deal: v.deal, price: v.price, rooms: v.rooms,
+      area: v.area, district: v.district, complex: v.complex };
+    const key = JSON.stringify(input);
+    if (hotCheck?.form !== form || hotCheck.key !== key) {
+      clearTimeout(hotCheck?.timer);
+      const check = hotCheck = { form, key, message: "Укажите цену, площадь, комнаты и район или ЖК для сравнения." };
+      const comparable = v.type === "flat" && Number(String(v.area).replace(",", ".")) > 5 && v.rooms !== "" &&
+        (v.district.trim() || v.complex.trim());
+      if (price && (o.id || comparable)) {
+        check.message = "Сравниваем цену…";
+        check.timer = setTimeout(async () => {
+          try {
+            const response = await call("/api/listings/hot-preview", input);
+            if (response.ok) {
+              check.result = response.data;
+              check.message = "Рамка появится, когда цена подойдёт по сравнению с рынком или по недавнему снижению.";
+            } else {
+              check.message = response.data.detail || "Сервис проверит цену при сохранении.";
+            }
+          } catch {
+            check.message = "Сервис проверит цену при сохранении.";
+          }
+          if (hotCheck === check && form.isConnected) paintHot(check);
+        }, 350);
+      } else if (price && v.type !== "flat") {
+        check.message = "Для этого типа объекта рамка доступна после снижения опубликованной цены.";
+      }
+    }
+    paintHot(hotCheck);
   }
   function updatePreview() {
     const v = formVals();
@@ -348,7 +409,7 @@
     const what = own ? [TYPES[x.type] || "", rooms, v.area && `${v.area} м²`, v.land && `${v.land} сот.`, v.floor && `${v.floor}${v.floors ? "/" + v.floors : ""} эт.`].filter(Boolean).join(", ") : o.title;
     const photo = (o.photos || [])[0];
     $("myPrev").innerHTML = `<p class="my-prev-l">Так увидят коллеги в поиске</p>
-      <div class="my-prev-card"><div class="my-prev-ph">${photo ? `<img src="${esc(photo)}" alt="">` : `<span class="ph-none"><img src="/static/favicon.svg" alt=""><small>Фото у агента</small></span>`}</div>
+      <div class="my-prev-card"><div class="my-prev-ph"><small class="hot-ribbon" id="myHotBadge" hidden></small>${photo ? `<img src="${esc(photo)}" alt="">` : `<span class="ph-none"><img src="/static/favicon.svg" alt=""><small>Фото у агента</small></span>`}</div>
         <div class="my-prev-b"><small>${esc(head(x) || "Район / ЖК / улица")}</small><b>${price ? esc(money(price, deal)) : "Цена"}</b>
           <span>${esc(what || "Параметры")}</span><em>${esc(place(x) || "")}</em></div></div>`;
     const has = (k) => String(v[k] || "").trim();
@@ -357,6 +418,7 @@
       [has("area"), "Площадь"], [!!pt, "Точка на карте"], [desc.trim().length > 40, "Описание (хотя бы пара предложений)"], [(o.photos || []).length > 0, "Фото"],
     ] : [[!!price, "Цена"], [desc.trim().length > 40, "Описание"], [(o.photos || []).length > 0, "Фото"]];
     $("myCheck").innerHTML = checks.map(([ok, t]) => `<li class="${ok ? "ok" : ""}">${ic(ok ? "check-circle" : "x-circle")}${t}</li>`).join("");
+    if (own) checkHot(v, price);
   }
   function showFor(t) {
     document.querySelectorAll("[data-show]").forEach((el) => { el.hidden = !el.dataset.show.split(" ").includes(t); });

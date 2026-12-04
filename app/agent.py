@@ -30,7 +30,8 @@ EDIT_FIELDS = ("price", "description", "status",      # что агент мож
                "district", "complex", "street", "house", "kinescope_url")   # 16.11: и адрес/район (очередь «Поправил агент»)
 PLACE_FIELDS = ("district", "complex", "street", "house")
 OWN_FIELDS = ("type", "deal", "rooms", "room_kind", "area", "land", "floor", "floors", "price", "district",
-              "complex", "street", "house", "description", "kinescope_url")
+              "complex", "street", "house", "description", "kinescope_url", "hot_enabled")
+MARKET_FIELDS = ("type", "deal", "rooms", "room_kind", "area", "price", "district", "complex")
 
 
 # ─── подтверждение номера ──────────────────────────────────────────────────
@@ -318,14 +319,7 @@ def _clean_price(v, deal: str | None = "sale") -> int | None:
     return n if n and 5_000 <= n <= 3_000_000_000 else None
 
 
-def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, data: dict) -> tuple[bool, str]:
-    from .ingest import _price_m2, _reindex, make_search_text, make_title
-    row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
-    ok, why = can_edit(conn, user, row)
-    if not ok:
-        return False, why
-    if _too_many_edits(conn, user["id"]):
-        return False, "Слишком много правок за час — попробуйте позже."
+def _listing_changes(conn, row, data):
     fields = OWN_FIELDS if row["source"] == "own" else EDIT_FIELDS
     changes: dict = {}
     for k in fields:
@@ -335,14 +329,18 @@ def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, d
         if k == "price":
             v = _clean_price(v, data.get("deal") or row["deal"])
             if v is None:
-                return False, "Проверьте цену."
+                return {}, "Проверьте цену."
         elif k in ("rooms", "floor", "floors"):
             v = int(v) if str(v).strip().isdigit() else None
         elif k in ("area", "land"):
             try:
                 v = float(str(v).replace(",", ".")) if str(v).strip() else None
             except ValueError:
-                return False, "Проверьте площадь."
+                return {}, "Проверьте площадь."
+        elif k == "hot_enabled":
+            if not isinstance(v, (bool, int)) or v not in (0, 1):
+                return {}, "Проверьте настройку отметки «Горячее»."
+            v = int(v)
         elif k == "description":
             v = (str(v).strip()[:3000]) or None
             if v and rules.extract_phones(v):
@@ -351,17 +349,17 @@ def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, d
             try:
                 v = listing_video.kinescope_url(str(v) if v is not None else "")
             except ValueError as exc:
-                return False, str(exc)
+                return {}, str(exc)
         elif k == "district":
             v = str(v).strip()[:80]
             if v and row["source"] != "own" and not geo.canonical_district(v):
-                return False, f"Района «{v}» нет в списке — выберите из подсказок или оставьте поле пустым."
+                return {}, f"Района «{v}» нет в списке — выберите из подсказок или оставьте поле пустым."
             v = (geo.canonical_district(v) or v) if v else None
         elif k == "complex" and row["source"] != "own":
             from . import cxnorm, geoaudit
             v = str(v).strip()[:120] or None
             if v and geoaudit.is_junk_complex(v):
-                return False, f"«{v}» — не название ЖК. Если ЖК нет, оставьте поле пустым."
+                return {}, f"«{v}» — не название ЖК. Если ЖК нет, оставьте поле пустым."
             v = cxnorm.canonical(conn, v) if v else None
         elif k == "street" and row["source"] != "own":
             from . import osmaddr
@@ -371,21 +369,87 @@ def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, d
             v = (str(v).strip()[:120]) or None
         if v != row[k]:
             changes[k] = v
+    if "rooms" in changes:
+        kind = changes.get("room_kind", row["room_kind"])
+        if changes["rooms"] == 0:
+            kind = "studio"
+        elif kind in (None, "studio"):
+            kind = "classic"
+        changes["room_kind"] = kind
+        changes["rooms_mask"] = rules.rooms_mask(kind, changes["rooms"])
+    return changes, ""
+
+
+def _own_market(conn, row, changes, now):
+    """Расчёт по введённым полям и последней опубликованной цене."""
+    from . import hooks
+    from .ingest import _price_m2
+
+    draft = {**dict(row), **changes}
+    if draft["deal"] != row["deal"]:
+        draft.update(prev_price=None, price_changed_at=None)
+    elif "price" in changes:
+        previous = row["price"] if row["is_active"] else None
+        draft.update(prev_price=previous, price_changed_at=now if previous else None)
+    if "price" in changes:
+        draft["price_doubt"] = None
+    draft["price_m2"] = _price_m2(draft["price"], draft["area"])
+    market = hooks.market_for(conn, draft, hooks.HOT_MIN_N) if not draft.get("price_doubt") else None
+    draft["market_diff"] = market["diff"] if market else None
+    return draft, market
+
+
+def hot_preview(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int | None, data: dict) -> tuple[dict | None, str]:
+    from . import hooks
+
+    now = int(time.time())
+    if listing_id:
+        row = conn.execute("SELECT * FROM listings WHERE id = ? AND source = 'own'", (listing_id,)).fetchone()
+        ok, why = can_edit(conn, user, row)
+        if not ok:
+            return None, why
+    else:
+        row = dict.fromkeys(OWN_FIELDS)
+        row.update(source="own", deal="rent" if data.get("deal") == "rent" else "sale", is_active=1, last_seen=now)
+    changes, why = _listing_changes(conn, row, {k: data[k] for k in MARKET_FIELDS if k in data})
+    if why:
+        return None, why
+    draft, market = _own_market(conn, row, changes, now)
+    return {"hot": hooks.is_hot({**draft, "hot_enabled": True}, now),
+            "market_diff": draft["market_diff"], "market_n": market["n"] if market else None}, ""
+
+
+def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, data: dict) -> tuple[bool, str]:
+    from .ingest import _price_m2, _reindex, make_search_text, make_title
+    row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+    ok, why = can_edit(conn, user, row)
+    if not ok:
+        return False, why
+    if _too_many_edits(conn, user["id"]):
+        return False, "Слишком много правок за час — попробуйте позже."
+    changes, why = _listing_changes(conn, row, data)
+    if why:
+        return False, why
     status = data.get("status")
     now = int(time.time())
     if changes:
+        updates = changes.copy()
         merged = {**dict(row), **changes}
-        if "rooms" in changes:   # для кнопок «Комнаты»: агент указывает обычное число комнат (0 — студия)
-            merged["room_kind"] = changes["room_kind"] = "studio" if merged["rooms"] == 0 else (
-                merged["room_kind"] if merged["room_kind"] not in (None, "studio") else "classic")
-            changes["rooms_mask"] = rules.rooms_mask(merged["room_kind"], merged["rooms"])
+        if row["source"] == "own" and changes.keys() & set(MARKET_FIELDS):
+            merged, _ = _own_market(conn, row, changes, now)
+            updates.update((k, merged[k]) for k in ("market_diff", "prev_price", "price_changed_at"))
         merged["title"] = make_title(merged)
         merged["search_text"] = make_search_text(merged)
-        sets = ", ".join(f"{k} = ?" for k in changes)
-        conn.execute(f"""UPDATE listings SET {sets}, title = ?, search_text = ?, price_m2 = ?, owner_user_id = ?,
-                         owner_edited_at = ? WHERE id = ?""",
-                     [*changes.values(), merged["title"], merged["search_text"],
-                      _price_m2(merged["price"], merged["area"]), user["id"], now, listing_id])
+        sets = ", ".join(f"{k} = ?" for k in updates)
+        saved = conn.execute(f"""UPDATE listings SET {sets}, title = ?, search_text = ?, price_m2 = ?, owner_user_id = ?,
+                           owner_edited_at = ? WHERE id = ? AND price IS ? AND deal IS ? AND is_active = ?
+                           AND owner_edited_at IS ? AND owner_user_id IS ?""",
+                        [*updates.values(), merged["title"], merged["search_text"], _price_m2(merged["price"], merged["area"]),
+                         user["id"], now, listing_id, row["price"], row["deal"], row["is_active"],
+                         row["owner_edited_at"], row["owner_user_id"]])
+        if not saved.rowcount:
+            conn.rollback()
+            return False, "Карточка уже обновилась. Обновите страницу и повторите правку."
         if "price" in changes:
             conn.execute("UPDATE listings SET price_doubt = NULL, price_fixed = 1, price_wrong = ? WHERE id = ?",
                          (row["price"], listing_id))
@@ -581,6 +645,10 @@ def revert_edit(conn: sqlite3.Connection, edit_id: int) -> bool:
     from .ingest import _price_m2
     conn.execute("UPDATE listings SET title = ?, search_text = ?, price_m2 = ? WHERE id = ?",
                  (title, st, _price_m2(row["price"], row["area"]), e["listing_id"]))
+    if row["source"] == "own" and e["field"] in MARKET_FIELDS:
+        conn.execute("UPDATE listings SET market_diff = NULL WHERE id = ?", (e["listing_id"],))
+        if e["field"] in ("price", "deal"):
+            conn.execute("UPDATE listings SET prev_price = NULL, price_changed_at = NULL WHERE id = ?", (e["listing_id"],))
     _reindex(conn, e["listing_id"], st)
     conn.execute("UPDATE listing_edits SET reverted = 1 WHERE id = ?", (edit_id,))
     conn.commit()

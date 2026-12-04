@@ -1,5 +1,7 @@
 """Запросы покупателей: разбор пожеланий, сохранение из чата, сведение с объектами."""
-from app import buyers
+import time
+
+from app import buyers, ingest
 
 
 def test_parse_request():
@@ -25,6 +27,39 @@ def test_request_saved_and_matched(conn, add):
     assert buyers.for_listing(conn, {**o, "price": 9_000_000}, False) == []   # дороже бюджета
     feed = buyers.feed(conn, True)
     assert feed["total"] == 1 and feed["items"][0]["phones"] == ["+79184445566"]
+
+
+def test_request_uses_text_phone_before_the_senders_number(conn):
+    text = "Куплю 2к в ФМР до 6,5 млн, наличка"
+    unlisted = ingest.add_message(conn, source="tg", text=text, sender="79181112233@lid")
+    assert ingest.process_message(conn, unlisted, use_llm=False)["kind"] == "request"
+    assert buyers.feed(conn, True)["total"] == 0
+
+    with_sender = ingest.add_message(conn, source="wa", text=text, sender="79181112233@c.us", msg_id="with-sender")
+    ingest.process_message(conn, with_sender, use_llm=False)
+    with_contact = ingest.add_message(conn, source="tg", text=text + ". Звонить 8 (918) 444-55-66",
+                                      sender="79181112233")
+    ingest.process_message(conn, with_contact, use_llm=False)
+    items = buyers.feed(conn, True)["items"]
+    assert {tuple(row["phones"]) for row in items} == {("+79181112233",), ("+79184445566",)}
+
+
+def test_legacy_requests_without_a_contact_do_not_count_or_use_a_page_slot(conn):
+    now = int(time.time())
+    sql = """INSERT INTO buyer_requests(text, deal, type, phones, first_seen, last_seen)
+             VALUES (?, 'sale', 'flat', ?, ?, ?)"""
+    old_contact = conn.execute(sql, ("Куплю квартиру, звонить +7 (918) 123-45-67", "[]", now - 2, now - 2)).lastrowid
+    no_contact = conn.execute(sql, ("Куплю квартиру, пишите в чат", "[null]", now - 1, now - 1)).lastrowid
+    conn.execute(sql, ("Нужна квартира", "bad json", now, now))
+    conn.execute(sql, ("Куплю квартиру, звонить +7 (918) 888-88-88", "[]", now, now))
+    conn.execute("INSERT INTO banned(kind,key,ts) VALUES ('phone','+79188888888',?)", (now,))
+
+    feed = buyers.feed(conn, True, first=no_contact, size=1)
+    assert feed["total"] == feed["new_24h"] == feed["pages"] == 1
+    assert [(r["id"], r["phones"], r["pinned"]) for r in feed["items"]] == [(old_contact, ["+79181234567"], False)]
+    summary = buyers.summary(conn, None)
+    assert summary["total"] == 1 and summary["latest"][0]["phones_count"] == 1
+    assert "+7" not in summary["latest"][0]["text"]
 
 
 def _user(conn, email):

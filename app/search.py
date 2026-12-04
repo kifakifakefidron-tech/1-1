@@ -479,7 +479,8 @@ def _where(qr: Query, now: int) -> tuple[str, list]:
         w.append("l.first_seen > ?"); p.append(qr.since)
     if qr.hot:
         # акт 14.10, С6: «Горячее» — 5–8 % базы: цена снизилась за неделю, заметно ниже рынка или «срочно» и дешевле рынка
-        w.append(f"""l.price_doubt IS NOT 1 AND ((l.prev_price >= l.price * {HOT_DROP} AND l.prev_price < l.price * 1.5 AND l.price_changed_at >= ?)
+        w.append(f"""l.hot_enabled = 1 AND l.price_doubt IS NOT 1
+                     AND ((l.prev_price >= l.price * {HOT_DROP} AND l.prev_price < l.price * 1.5 AND l.price_changed_at >= ?)
                      OR (l.market_diff BETWEEN {HOT_FLOOR} AND {HOT_MARKET} AND l.last_seen >= ?))""")
         p += [now - 7 * 86400, now - 7 * 86400]
     # 19.10 (Артём: «находится то, что совпадает в тексте, описании, ЖК и т. п.»): каждое слово, которое не стало фильтром,

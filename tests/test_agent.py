@@ -216,6 +216,40 @@ def test_own_listing_lifecycle(env, monkeypatch):
     assert conn.execute("SELECT is_active FROM listings WHERE id = ?", (lid,)).fetchone()[0] == 0
 
 
+def test_own_hot_badge_uses_market_price_and_owner_setting(env, monkeypatch):
+    from app import hooks
+
+    c, conn, _ = env
+    _login(c, conn)
+    _verify(c, conn)
+    market = {("sale", "d", "ФМР", 1): (100_000, 15)}
+    monkeypatch.setattr(hooks, "market", lambda _conn: market)
+    vals = {"type": "flat", "deal": "sale", "rooms": "1", "area": "50", "district": "ФМР",
+            "price": "4", "hot_enabled": True}
+
+    preview = c.post("/api/listings/hot-preview", json=vals)
+    assert preview.json() == {"hot": "market", "market_diff": -20, "market_n": 15}
+    published = c.post("/api/agent/listings", json=vals)
+    assert published.status_code == 200, published.text
+    lid = published.json()["id"]
+    assert next(it for it in published.json()["items"] if it["id"] == lid)["hot"] == "market"
+    assert c.get(f"/api/listings/{lid}").json()["hot"] == "market"
+    assert lid in {it["id"] for it in c.get("/api/listings?hot=1").json()["items"] if it["hot"] == "market"}
+
+    assert c.post(f"/api/agent/listings/{lid}", json={"hot_enabled": False}).json()["ok"]
+    assert c.get(f"/api/listings/{lid}").json()["hot"] is None
+    assert lid not in {it["id"] for it in c.get("/api/listings?hot=1").json()["items"]}
+    assert c.post(f"/api/agent/listings/{lid}", json={"price": "5", "hot_enabled": True, "market_diff": -20}).json()["ok"]
+    assert c.get(f"/api/listings/{lid}").json()["hot"] is None
+
+    market[("sale", "d", "ФМР", 1)] = (100_000, 14)
+    dropped = c.post("/api/listings/hot-preview", json={**vals, "id": lid, "price": "4,4"})
+    assert dropped.json() == {"hot": "drop", "market_diff": None, "market_n": None}
+    assert c.post(f"/api/agent/listings/{lid}", json={"price": "4,4"}).json()["ok"]
+    assert lid in {it["id"] for it in c.get("/api/listings?hot=1").json()["items"] if it["hot"] == "drop"}
+    assert conn.execute("SELECT prev_price FROM listings WHERE id=?", (lid,)).fetchone()[0] == 5_000_000
+
+
 def test_own_listing_expires_if_ignored(env):
     c, conn, _ = env
     _login(c, conn)

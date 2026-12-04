@@ -20,7 +20,8 @@ def _req(conn, text, sender_name="Ольга", chat="Риелторы ФМР", n
 
 def test_export_filters_and_cursor(conn):
     a = _req(conn, "Куплю 2к в ФМР до 7 млн, наличные. 89184445566")
-    _req(conn, "Ищу дом в ЮМР до 15 млн, без телефона в тексте")                     # нет номера — пропуск
+    conn.execute("""INSERT INTO buyer_requests (text, deal, first_seen, last_seen)
+                    VALUES ('Ищу дом в ЮМР до 15 млн, без телефона в тексте', 'sale', 1, 1)""")  # старая запись без номера
     _req(conn, "Куплю студию в ЦМР до 5 млн. 89181112233", sender_name="+7 918 111-22-33")
     _req(conn, "Ищу участок в Новой Адыгее до 3 млн. 89187770000")
     uid = conn.execute("INSERT INTO users (email, created) VALUES ('a@x.ru', 0)").lastrowid

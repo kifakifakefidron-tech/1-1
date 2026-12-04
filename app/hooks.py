@@ -147,18 +147,20 @@ def update_market_diff(conn: sqlite3.Connection) -> int:
 
     groups = offers.groups(conn)
     changed = []
-    for r in conn.execute("""SELECT id, type, deal, complex, district, price, area, price_m2, market_diff, price_doubt, rooms, room_kind, repair
+    for r in conn.execute("""SELECT id, source, type, deal, complex, district, price, area, price_m2, market_diff,
+                                    price_doubt, rooms, room_kind, repair, owner_edited_at
                              FROM listings WHERE is_active = 1"""):
         mk = None
         if not r["price_doubt"]:
-            group = groups.get(r["id"])
+            group = groups.get(r["id"]) if r["source"] != "own" else None
             mk = offer_market(conn, group, r["price"], strong_only=True) if group else market_for(conn, dict(r), HOT_MIN_N)
         diff = mk["diff"] if mk else None
         if diff != r["market_diff"]:
-            changed.append((diff, r["id"]))
-    conn.executemany("UPDATE listings SET market_diff = ? WHERE id = ?", changed)
+            changed.append((diff, r["id"], r["price"], r["price_m2"], r["owner_edited_at"]))
+    saved = conn.executemany("""UPDATE listings SET market_diff = ? WHERE id = ? AND price IS ?
+                                AND price_m2 IS ? AND owner_edited_at IS ?""", changed).rowcount
     conn.commit()
-    return len(changed)
+    return saved
 
 
 def is_hot(it: dict, now: int | None = None) -> str | None:
@@ -167,12 +169,12 @@ def is_hot(it: dict, now: int | None = None) -> str | None:
     средней по ЖК/району (по 15+ объектам) и объект присылали за неделю. None — не горячее."""
     from .search import HOT_DROP, HOT_FLOOR, HOT_MARKET
     now = int(now or time.time())
-    if it.get("price_doubt") or not it.get("price"):
+    if not it.get("hot_enabled", True) or not it.get("is_active", True) or it.get("price_doubt") or not it.get("price"):
         return None
     pp, p = it.get("prev_price"), it["price"]
     if pp and p * HOT_DROP <= pp < p * 1.5 and (it.get("price_changed_at") or 0) >= now - 7 * 86400:
         return "drop"
-    d = it.get("market_diff_raw")
+    d = it.get("market_diff_raw", it.get("market_diff"))
     if d is not None and HOT_FLOOR <= d <= HOT_MARKET and (it.get("last_seen") or 0) >= now - 7 * 86400:
         return "market"
     return None
@@ -183,21 +185,33 @@ def annotate(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
     # 31.10 (Артём: «в фильтре «Горячие» есть карточки без рамки»): фильтр берёт listings.market_diff (пересчёт раз в 15 мин),
     # а рамка считала разницу заново — средние успевали сдвинуться, и объект на границе (−15 %) был в фильтре, но без рамки.
     # Теперь «горячее» и процент — из той же записанной цифры, что фильтр; средняя и с чем сравнили — для подписи.
-    ids = [it["id"] for it in items if it.get("id")]
-    saved = {r[0]: (r[1], r[2]) for r in conn.execute(
-        f"SELECT id, market_diff, price_doubt FROM listings WHERE id IN ({','.join('?' * len(ids))})", ids)} if ids else {}
+    ids = {it["id"] for it in items if it.get("id")}
+    best_offers = {}
     for it in items:
-        diff, doubt = saved.get(it.get("id"), (None, None))
+        if (group := it.get("offer_group")) and group["min_price"] is not None:
+            best = next((o for o in group["offers"] if o["matches"] and o["price"] == group["min_price"]), None)
+            if best:
+                best_offers[it["id"]] = best
+                ids.add(best["id"])
+    saved = {r["id"]: dict(r) for r in conn.execute(f"""SELECT id, source, market_diff, price_doubt, hot_enabled,
+                    prev_price, price_changed_at FROM listings WHERE id IN ({','.join('?' * len(ids))})""", tuple(ids))} if ids else {}
+    for it in items:
+        price_info = saved.get(it.get("id"), {})
+        diff, doubt = price_info.get("market_diff"), price_info.get("price_doubt")
         it["price_doubt"] = doubt
         if "market" in it:
             mk = it["market"]
             group = it.get("offer_group")
             price = group["min_price"] if group else it["price"]
-            best = next((o for o in group["offers"] if o["matches"] and o["price"] == price), None) if group else None
-            hot_input = {**it, "price": price, "price_doubt": False,
+            best = best_offers.get(it["id"])
+            selected = saved.get(best["id"], {}) if best else price_info
+            hot_input = {**it, "price": price, "price_doubt": selected.get("price_doubt"),
+                         "hot_enabled": selected.get("hot_enabled", True),
                          "last_seen": best["last_seen"] if best else it["last_seen"],
-                         "prev_price": it["prev_price"] if not group or (best and best["id"] == it["id"]) else None,
-                         "market_diff_raw": mk["diff"] if mk and mk["n"] >= HOT_MIN_N else None}
+                         "prev_price": selected.get("prev_price"),
+                         "price_changed_at": selected.get("price_changed_at"),
+                         "market_diff_raw": selected.get("market_diff") if selected.get("source") == "own"
+                         else mk["diff"] if mk and mk["n"] >= HOT_MIN_N else None}
             it["hot"] = is_hot(hot_input)
             it["price_doubt"] = bool(doubt and price is None)
             continue
@@ -205,15 +219,13 @@ def annotate(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
         ok = diff is not None and diff <= HOT_MIN_DIFF
         it["market_diff"] = diff if ok else None
         it["market_n"] = mk["n"] if ok and mk else None   # «ниже рынка на 18 % · по 23 объектам»
-        it["market_diff_raw"] = diff
-        it["hot"] = is_hot(it)
+        it["hot"] = is_hot({**it, "market_diff_raw": diff, "hot_enabled": price_info.get("hot_enabled", True)})
         if not doubt:
             it.pop("price_doubt", None)
         if ok and mk:   # 29.10: для шкалы «к рынку» на горячей карточке — с чем сравнили и средняя цена такой же площади
             it["market_base"] = mk["base"]
             it["market_median"] = mk["median"]
             it["market_price"] = round(mk["median"] * it["area"]) if it.get("area") else None
-        it.pop("market_diff_raw", None)
     return items
 
 

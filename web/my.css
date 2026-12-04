@@ -69,6 +69,8 @@
 .my-price input { width: 220px; padding: 14px 16px; border-radius: 16px; border: 1px solid var(--glass-line); background: rgba(0, 0, 0, .16);
   color: var(--ink); font: 600 24px var(--display); }
 .my-price span { color: var(--ink-2); font-size: 15px; }
+.my-hot-option { display: flex; align-items: center; gap: 9px; width: fit-content; font-size: 14px; cursor: pointer; }
+.my-hot-option input { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--gold); }
 .my-phs { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
 .my-ph { position: relative; aspect-ratio: 1; border-radius: 14px; overflow: hidden; background: rgba(0, 0, 0, .2); }
 .my-ph img { width: 100%; height: 100%; object-fit: cover; }
@@ -96,6 +98,7 @@
 .my-prev { padding: 14px; border-radius: 22px; border: 1px solid var(--glass-line); background: rgba(255, 255, 255, .04); }
 .my-prev-l { margin: 0 0 10px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); }
 .my-prev-card { border-radius: 18px; overflow: hidden; background: rgba(255, 255, 255, .06); border: 1px solid rgba(255, 255, 255, .07); }
+.my-prev-card.hot { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold); }
 .my-prev-ph { position: relative; aspect-ratio: 4 / 3; background: rgba(0, 0, 0, .2); display: grid; place-items: center; }
 .my-prev-ph img { width: 100%; height: 100%; object-fit: cover; }
 .my-prev-ph span { display: grid; justify-items: center; gap: 6px; color: var(--ink-3); font-size: 12px; }

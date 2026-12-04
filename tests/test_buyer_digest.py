@@ -31,10 +31,10 @@ class BuyerDigestTests(unittest.TestCase):
                              VALUES ('flat','sale','Двухкомнатная',?,?,?,?,?)""",
                           (YESTERDAY, YESTERDAY, source, uid, active))
 
-    def request(self, ts, *, author=None, active=True, removed=0, last_seen=None):
-        self.conn.execute("""INSERT INTO buyer_requests (text, deal, type, first_seen, last_seen, user_id, is_active, removed)
-                             VALUES ('Ищу помещение в аренду','rent','commercial',?,?,?,?,?)""",
-                          (ts, last_seen or ts, author, active, removed))
+    def request(self, ts, *, author=None, active=True, removed=0, last_seen=None, phones='["+79181112233"]'):
+        self.conn.execute("""INSERT INTO buyer_requests (text, deal, type, first_seen, last_seen, user_id, is_active, removed, phones)
+                             VALUES ('Ищу помещение в аренду','rent','commercial',?,?,?,?,?,?)""",
+                          (ts, last_seen or ts, author, active, removed, phones))
         self.conn.commit()
 
     def run_digest(self, now=MORNING):
@@ -51,6 +51,7 @@ class BuyerDigestTests(unittest.TestCase):
         self.request(YESTERDAY - 1, last_seen=YESTERDAY + 1)
         self.request(YESTERDAY, active=False)
         self.request(YESTERDAY, removed=1)
+        self.request(YESTERDAY, phones="[]")
 
         self.assertEqual(self.run_digest(MORNING - 1), 0)
         self.assertEqual(self.run_digest(), 1)

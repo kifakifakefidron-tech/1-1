@@ -752,17 +752,19 @@ def api_listing(request: Request, body: dict | None = None):
     first_seen, migrated, _ = offers.first_publication(group or (row,), archived)
     d.update(first_seen=first_seen, catalog_migrated=bool(migrated))
     if group:
-        d["market"] = hooks.offer_market(conn, group, None if row["price_doubt"] else row["price"])
         visible = [item for alias, item in reps.items() if alias == item["id"]]
         if len(visible) > 1:
             d["offer_group"] = offers.summary(visible)
+    if group and row["source"] != "own":
+        d["market"] = hooks.offer_market(conn, group, None if row["price_doubt"] else row["price"])
         mk = d["market"]
         diff = mk["diff"] if mk and mk["n"] >= hooks.HOT_MIN_N else None
     else:
         hot_mk = hooks.market_for(conn, d, hooks.HOT_MIN_N) if not row["price_doubt"] else None
         d["market"] = hot_mk or (hooks.market_for(conn, d) if not row["price_doubt"] else None)
         diff = row["market_diff"]
-    d["hot"] = hooks.is_hot({**d, "price_doubt": row["price_doubt"], "market_diff_raw": diff})
+    d["hot"] = hooks.is_hot({**d, "price_doubt": row["price_doubt"], "market_diff_raw": diff,
+                            "hot_enabled": row["hot_enabled"]})
     tools_access = bool(user and access)
     d["tools_access"] = tools_access
     d["note"] = hooks.get_note(conn, user["id"], lid) if tools_access else None
@@ -875,7 +877,7 @@ def _stats() -> dict:
         "messages_24h": one("SELECT COUNT(*) FROM messages WHERE ts >= ?", day),
         "duplicates_merged": one("SELECT COUNT(*) FROM listing_events WHERE match != 'new'"),
         "districts": one("SELECT COUNT(DISTINCT district) FROM listings WHERE is_active=1 AND district IS NOT NULL"),
-        "requests": one("SELECT COUNT(*) FROM buyer_requests WHERE is_active = 1 AND removed = 0"),   # 01.11: запросы покупателей
+        "requests": one(f"SELECT COUNT(*) FROM buyer_requests WHERE {buyers.PUBLIC_REQUEST}"),
         # 31.10 (Артём): на первом экране вместо «районов на карте» — сколько неактуальных объектов убрали с сайта:
         # проданные, под задатком, не присылали 15 дней, удалённые админом. Склеенные повторы и чужие чаты сюда не входят.
         # 02.11 (Артём): «показывать, сколько убрано за сутки, а не в общем — так же, как новые» (removed_at — триггер trg_removed_v2)
@@ -2179,6 +2181,9 @@ def _agent_items(conn, user) -> list[dict]:
         it["live_until"], it["delete_at"] = agent.lifecycle(r)
         it["stats"] = stats.get(r["id"])
         it["geo_mine"] = r["geo_src"] == "agent"   # точку поставил сам агент — её можно убрать
+        if r["source"] == "own":
+            it["hot_enabled"] = bool(r["hot_enabled"])
+            it["hot"] = hooks.is_hot(dict(r))
         out.append(it)
     return out
 
@@ -2293,6 +2298,19 @@ def api_agent_edit(request: Request, body: dict | None = None):
     if not ok:
         return _err(why, 403 if "управляет" in why or "нет вашего" in why else 400)
     return JSONResponse({"ok": True, "text": why, "items": _agent_items(conn, user)})
+
+
+def api_own_hot_preview(request: Request, body: dict | None = None):
+    user, err = _need_access(request, "Проверка цены объявления")
+    if err:
+        return err
+    conn = db.get()
+    data = body or {}
+    lid = _num(data.get("id"), int)
+    if not lid and not agent.verified_phones(conn, user["id"]):
+        return _err("Сначала подтвердите свой номер.", 403)
+    result, why = agent.hot_preview(conn, user, lid, data)
+    return JSONResponse(result) if result is not None else _err(why)
 
 
 def api_agent_describe(request: Request, body: dict | None = None):
@@ -3580,6 +3598,7 @@ routes = [
     Route("/contacts", threaded(contacts_page)),
     Route("/api/meta", threaded(api_meta)),
     Route("/api/listings", threaded(api_listings)),
+    Route("/api/listings/hot-preview", threaded(api_own_hot_preview), methods=["POST"]),
     Route("/api/listings/{id:int}", threaded(api_listing)),
     Route("/api/facets", threaded(api_facets)),
     Route("/api/map", threaded(api_map)),
