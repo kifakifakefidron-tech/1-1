@@ -12,8 +12,13 @@ COPY app ./app
 COPY web ./web
 COPY tools ./tools
 
-RUN useradd --create-home --uid 1000 strely && mkdir -p /app/data && chown strely /app/data
+RUN chmod -R a+rX /app/app /app/web /app/tools \
+    && useradd --create-home --uid 1000 strely \
+    && mkdir -p /app/data \
+    && chown strely /app/data
 USER strely
+# Проверяем, что пользователь контейнера может загрузить оба процесса.
+RUN python -c "from app import server, worker"
 
 EXPOSE 8090
 # WEB_WORKERS в .env — сколько процессов сайта (по числу ядер сервера: nproc); по умолчанию 2

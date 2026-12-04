@@ -254,7 +254,7 @@ Caddy не получает пароли из `.env`, журналы конте�
 | Что нужно | Команда |
 |-----------|---------|
 | Что делает worker | `docker compose logs -f --tail 50 worker` (выход — `Ctrl+C`) |
-| Обновить после изменений на GitHub | `git pull && docker compose up -d --build` |
+| Обновить после изменений на GitHub | `(umask 022 && git pull --ff-only && docker compose up -d --build)` |
 | Применить изменения в `.env` | `docker compose up -d` |
 | Перезапустить | `docker compose restart` |
 | Остановить | `docker compose down` |
