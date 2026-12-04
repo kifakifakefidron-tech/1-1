@@ -2181,7 +2181,9 @@ def _agent_items(conn, user) -> list[dict]:
         it["live_until"], it["delete_at"] = agent.lifecycle(r)
         it["stats"] = stats.get(r["id"])
         it["geo_mine"] = r["geo_src"] == "agent"   # точку поставил сам агент — её можно убрать
+        it["geo_locked"] = r["geo_status"] in ("manual", "feed")
         if r["source"] == "own":
+            it["own_repair"] = r["own_repair"]
             it["hot_enabled"] = bool(r["hot_enabled"])
             it["hot"] = hooks.is_hot(dict(r))
         out.append(it)
@@ -2205,7 +2207,7 @@ def api_agent(request: Request, body: dict | None = None):
         "verify_methods": [m for m, on in (("call", callcheck.enabled()), ("max", bool(config.VERIFY_NUMBER))) if on],
         "own_days": config.OWN_LISTING_DAYS, "max_photos": config.MAX_PHOTOS, "items": _agent_items(conn, user),
         "archive_days": config.ARCHIVE_DAYS,
-        "max_video_bytes": listing_video.MAX_BYTES,
+        "max_video_bytes": listing_video.MAX_BYTES, "max_draft_photo_data": agent.MAX_DRAFT_PHOTO_DATA, "point_box": agent.POINT_BOX,
         "signup_consent": _signup_choice(conn, user["id"]),
     })
 
@@ -2311,6 +2313,24 @@ def api_own_hot_preview(request: Request, body: dict | None = None):
         return _err("Сначала подтвердите свой номер.", 403)
     result, why = agent.hot_preview(conn, user, lid, data)
     return JSONResponse(result) if result is not None else _err(why)
+
+
+def api_address_point(request: Request, body: dict | None = None):
+    user, err = _need_access(request, "Поиск точки по адресу")
+    if err:
+        return err
+    conn = db.get()
+    query = request.query_params
+    listing_id = _num(query.get("id"), int)
+    settlement = None
+    if listing_id:
+        row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
+        ok, why = agent.can_edit(conn, user, row)
+        if not ok:
+            return _err(why, 403)
+        settlement = row["settlement"]
+    point = agent.address_point(conn, query.get("street", "").strip()[:120], query.get("house", "").strip()[:120], settlement)
+    return JSONResponse({"point": {"lat": point[0], "lon": point[1]} if point else None})
 
 
 def api_agent_describe(request: Request, body: dict | None = None):
@@ -3599,6 +3619,7 @@ routes = [
     Route("/api/meta", threaded(api_meta)),
     Route("/api/listings", threaded(api_listings)),
     Route("/api/listings/hot-preview", threaded(api_own_hot_preview), methods=["POST"]),
+    Route("/api/listings/address-point", threaded(api_address_point)),
     Route("/api/listings/{id:int}", threaded(api_listing)),
     Route("/api/facets", threaded(api_facets)),
     Route("/api/map", threaded(api_map)),

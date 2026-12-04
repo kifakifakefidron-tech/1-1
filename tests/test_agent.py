@@ -3,6 +3,7 @@
 import base64
 import json
 import time
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
@@ -185,9 +186,11 @@ def test_own_listing_lifecycle(env, monkeypatch):
     c, conn, _ = env
     _login(c, conn)
     _verify(c, conn)
+    images = [JPEG, JPEG + b"1"]
+    drafts = ["data:image/jpeg;base64," + base64.b64encode(image).decode() for image in images]
     r = c.post("/api/agent/listings", json={"type": "flat", "deal": "sale", "rooms": "1", "area": "38",
                                             "floor": "5", "floors": "9", "price": "4,2",
-                                            "district": "ФМР", "description": "Хорошая квартира"})
+                                            "district": "ФМР", "description": "Хорошая квартира", "photos": drafts})
     assert r.status_code == 200, r.text
     lid = r.json()["id"]
     row = conn.execute("SELECT * FROM listings WHERE id = ?", (lid,)).fetchone()
@@ -195,11 +198,13 @@ def test_own_listing_lifecycle(env, monkeypatch):
     assert row["expires_at"] > time.time() + 19 * 86400
     assert c.get(f"/api/listings/{lid}").json()["phones"] == ["+79181112233"]
     assert lid in [i["id"] for i in c.get("/api/listings?q=хорошая").json()["items"]]
-    # Фото
-    data = "data:image/jpeg;base64," + base64.b64encode(JPEG).decode()
+    published = c.get(f"/api/listings/{lid}").json()["photos"]
+    assert [c.get(url).content for url in published] == images
+    # Фото по-прежнему можно добавить и после публикации.
+    data = "data:image/jpeg;base64," + base64.b64encode(JPEG + b"2").decode()
     photos = c.post(f"/api/agent/listings/{lid}/photos", json={"data": data}).json()["photos"]
-    assert len(photos) == 1 and c.get(photos[0]).content == JPEG
-    assert c.request("DELETE", f"/api/agent/listings/{lid}/photos", json={"url": photos[0]}).json()["photos"] == []
+    assert photos[:2] == published and c.get(photos[2]).content == JPEG + b"2"
+    assert c.request("DELETE", f"/api/agent/listings/{lid}/photos", json={"url": photos[2]}).json()["photos"] == published
     # За 3 дня до срока — письмо «актуален?»
     sent = []
     conn.execute("UPDATE listings SET expires_at = ? WHERE id = ?", (int(time.time()) + 86400, lid))
@@ -214,6 +219,93 @@ def test_own_listing_lifecycle(env, monkeypatch):
     assert "неверна" in c.get(f"/agent/confirm?l={lid}&a=no&t=bad").text
     c.get(f"/agent/confirm?l={lid}&a=no&t={agent.confirm_token(lid, 'no')}")
     assert conn.execute("SELECT is_active FROM listings WHERE id = ?", (lid,)).fetchone()[0] == 0
+
+
+def test_failed_draft_photo_publish_does_not_leave_listing_or_files(env, monkeypatch):
+    c, conn, _ = env
+    _login(c, conn)
+    _verify(c, conn)
+    draft = {"type": "flat", "price": "5", "district": "ФМР"}
+    photos = [base64.b64encode(image).decode() for image in (JPEG, JPEG + b"1")]
+    url = "/api/agent/listings"
+    assert c.post(url, json={**draft, "photos": [photos[0], "invalid"]}).status_code == 400
+    folder = Path(config.PHOTOS_DIR)
+    assert not folder.exists()
+
+    open_file = Path.open
+    opened = []
+
+    def fail_second(path, mode="r", *args, **kwargs):
+        if mode == "xb":
+            opened.append(path)
+            if len(opened) == 2:
+                raise OSError("test write failure")
+        return open_file(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_second)
+    assert c.post(url, json={**draft, "photos": photos}).status_code == 400
+    assert len(opened) == 2 and not list(folder.glob("*/*.jpg"))
+    assert not conn.execute("SELECT 1 FROM listings WHERE source = 'own'").fetchone()
+    assert c.post(url, json={**draft, "photos": photos}).status_code == 200
+
+
+def test_own_repair_choice_controls_search_and_survives_reindexing(env):
+    c, conn, _ = env
+    _login(c, conn)
+    _verify(c, conn)
+    draft = {"type": "flat", "rooms": "1", "area": "40", "district": "ФМР", "price": "5",
+             "description": "Предчистовая отделка", "own_repair": "yes"}
+    result = c.post("/api/agent/listings", json=draft)
+    assert result.status_code == 200, result.text
+    lid = result.json()["id"]
+    search_url = "/api/listings"
+    assert lid in {x["id"] for x in c.get(search_url, params={"cond": "repair"}).json()["items"]}
+    assert lid not in {x["id"] for x in c.get(search_url, params={"cond": "norepair"}).json()["items"]}
+    assert c.get(f"{search_url}/{lid}").json()["repair"] == "yes"
+    assert ingest.recheck_phrase(conn, "предчистовая") == 0
+    url = f"/api/agent/listings/{lid}"
+    saved = c.post(url, json={"own_repair": "no", "description": "Свежий ремонт"})
+    assert saved.status_code == 200
+    item = next(x for x in saved.json()["items"] if x["id"] == lid)
+    assert (item["own_repair"], item["repair"]) == ("no", "no")
+    assert lid in {x["id"] for x in c.get(search_url, params={"cond": "norepair"}).json()["items"]}
+    assert c.post(url, json={"own_repair": ""}).status_code == 200
+    assert c.get(f"{search_url}/{lid}").json()["repair"] == "yes"
+
+
+def test_own_address_point_and_manual_override(env):
+    from app import geocode
+
+    c, conn, _ = env
+    _login(c, conn)
+    _verify(c, conn)
+    conn.execute("""INSERT INTO osm_addr(street_key, street, house_key, city, lat, lon) VALUES
+                    ('евгении жигуленко','Евгении Жигуленко','11к7','',45.1,38.98),
+                    ('евгении жигуленко','Евгении Жигуленко','11к9','',45.11,38.99)""")
+    db.set_state(conn, "osm_addr_ts", "agent-address-test")
+    conn.commit()
+    address = {"street": "ул. Евгении Жигуленко", "house": "11, корп. 7"}
+    lookup = "/api/listings/address-point"
+    assert c.get(lookup, params=address).json()["point"] == {"lat": 45.1, "lon": 38.98}
+    assert c.get(lookup, params={**address, "house": "11 к8"}).json()["point"] is None
+    created = c.post("/api/agent/listings", json={**address, "type": "flat", "price": "5", "locate_address": True})
+    assert created.status_code == 200, created.text
+    lid = created.json()["id"]
+
+    def row():
+        return conn.execute("SELECT * FROM listings WHERE id = ?", (lid,)).fetchone()
+
+    first = row()
+    assert (first["lat"], first["lon"], first["geo_src"]) == (45.1, 38.98, "osm-house")
+    url = f"/api/agent/listings/{lid}"
+    assert c.post(url, json={"house": "11 к9", "locate_address": True}).status_code == 200
+    assert row()["lat"] == 45.11
+    stale = row()
+    assert c.post(url, json={"lat": 45.102, "lon": 38.985, "locate_address": True}).status_code == 200
+    assert c.post(url, json={"house": "11 к7", "locate_address": True}).status_code == 200
+    assert (row()["lat"], row()["lon"], row()["geo_src"]) == (45.102, 38.985, "agent")
+    assert not geocode.store_automatic_point(conn, stale, (45.11, 38.99, "ok", "osm-house"))
+    conn.rollback()
 
 
 def test_own_hot_badge_uses_market_price_and_owner_setting(env, monkeypatch):

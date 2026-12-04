@@ -263,11 +263,10 @@ def repair_now(conn: sqlite3.Connection, listing_id: int, text: str) -> tuple[st
 
 
 def _rows_repair(conn: sqlite3.Connection, rows) -> int:
-    """Пересчитать ремонт у объектов (id, search_text, repair, repair_doubt, admin_fields); пишем только изменившиеся.
-    Ручная правка админа (admin_fields.repair) — как есть. Число изменённых."""
+    """Пересчитать ремонт по тексту у карточек без явно выбранного состояния."""
     n = 0
     for r in rows:
-        if r["admin_fields"] and '"repair"' in r["admin_fields"]:
+        if r["own_repair"] or (r["admin_fields"] and '"repair"' in r["admin_fields"]):
             continue
         rep, doubt = repair_now(conn, r["id"], r["search_text"] or "")
         if (rep, doubt) != (r["repair"], r["repair_doubt"]):
@@ -279,7 +278,7 @@ def _rows_repair(conn: sqlite3.Connection, rows) -> int:
 def recheck_phrase(conn: sqlite3.Connection, key: str) -> int:
     """Пересчитать объявления, где есть эти слова (после «выучить» / «забыть»). 01.11: порциями по 300 с записью после
     каждой — раньше всё шло одной записью, и при тысячах объявлений с «ремонт» база была занята надолго."""
-    rows = conn.execute("""SELECT id, search_text, repair, repair_doubt, admin_fields FROM listings
+    rows = conn.execute("""SELECT id, search_text, repair, repair_doubt, own_repair, admin_fields FROM listings
                            WHERE instr(search_text, ?) > 0""", (key,)).fetchall()
     n = 0
     for i in range(0, len(rows), 300):
@@ -295,9 +294,9 @@ def _reindex(conn: sqlite3.Connection, listing_id: int, text: str, *, repair_tex
     # дальше — выученные слова (repair_phrase), потом правила
     rep, doubt = repair_now(conn, listing_id, text if repair_text is None else repair_text)
     conn.execute("""UPDATE listings SET repair = CASE WHEN json_type(admin_fields, '$.repair') IS NOT NULL
-                    THEN NULLIF(json_extract(admin_fields, '$.repair'), '') ELSE ? END,
-                    repair_doubt = CASE WHEN json_type(admin_fields, '$.repair') IS NOT NULL THEN 0 ELSE ? END WHERE id = ?""",
-                 (rep, doubt, listing_id))   # ремонт, поправленный админом, не пересчитываем
+                    THEN NULLIF(json_extract(admin_fields, '$.repair'), '') ELSE COALESCE(own_repair, ?) END,
+                    repair_doubt = CASE WHEN own_repair IS NOT NULL OR json_type(admin_fields, '$.repair') IS NOT NULL
+                    THEN 0 ELSE ? END WHERE id = ?""", (rep, doubt, listing_id))
 
 
 REPAIR_V = "6"   # 31.10: выученные слова — целым словом, общие («ремонт») выключены; пересчёт всех по текущим словам
@@ -314,7 +313,7 @@ def backfill_repair(conn: sqlite3.Connection, budget_s: float = 3.0) -> int:
     pos = int(db.get_state(conn, "repair_v_pos") or 0)
     t0, n = time.monotonic(), 0
     while time.monotonic() - t0 < budget_s:
-        rows = conn.execute("""SELECT id, search_text, repair, repair_doubt, admin_fields FROM listings
+        rows = conn.execute("""SELECT id, search_text, repair, repair_doubt, own_repair, admin_fields FROM listings
                                WHERE id > ? ORDER BY id LIMIT 300""", (pos,)).fetchall()
         if not rows:
             db.set_state(conn, "repair_v", REPAIR_V)

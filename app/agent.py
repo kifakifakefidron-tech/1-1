@@ -19,6 +19,7 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from . import accounts, config, geo, listing_video, notices, offers, rules
@@ -30,8 +31,9 @@ EDIT_FIELDS = ("price", "description", "status",      # что агент мож
                "district", "complex", "street", "house", "kinescope_url")   # 16.11: и адрес/район (очередь «Поправил агент»)
 PLACE_FIELDS = ("district", "complex", "street", "house")
 OWN_FIELDS = ("type", "deal", "rooms", "room_kind", "area", "land", "floor", "floors", "price", "district",
-              "complex", "street", "house", "description", "kinescope_url", "hot_enabled")
-MARKET_FIELDS = ("type", "deal", "rooms", "room_kind", "area", "price", "district", "complex")
+              "complex", "street", "house", "description", "kinescope_url", "hot_enabled", "own_repair")
+MARKET_FIELDS = ("type", "deal", "rooms", "room_kind", "area", "price", "district", "complex", "own_repair", "description")
+MAX_DRAFT_PHOTO_DATA = 10_000_000
 
 
 # ─── подтверждение номера ──────────────────────────────────────────────────
@@ -341,6 +343,10 @@ def _listing_changes(conn, row, data):
             if not isinstance(v, (bool, int)) or v not in (0, 1):
                 return {}, "Проверьте настройку отметки «Горячее»."
             v = int(v)
+        elif k == "own_repair":
+            if v not in (None, "", "yes", "no"):
+                return {}, "Выберите состояние ремонта."
+            v = v or None
         elif k == "description":
             v = (str(v).strip()[:3000]) or None
             if v and rules.extract_phones(v):
@@ -383,9 +389,14 @@ def _listing_changes(conn, row, data):
 def _own_market(conn, row, changes, now):
     """Расчёт по введённым полям и последней опубликованной цене."""
     from . import hooks
-    from .ingest import _price_m2
+    from .ingest import _price_m2, make_search_text, repair_now
 
     draft = {**dict(row), **changes}
+    fixed = json.loads(draft.get("admin_fields") or "{}")
+    if "repair" in fixed:
+        draft["repair"] = fixed["repair"] or None
+    else:
+        draft["repair"] = draft["own_repair"] or repair_now(conn, draft.get("id", 0), make_search_text(draft))[0]
     if draft["deal"] != row["deal"]:
         draft.update(prev_price=None, price_changed_at=None)
     elif "price" in changes:
@@ -454,8 +465,9 @@ def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, d
             conn.execute("UPDATE listings SET price_doubt = NULL, price_fixed = 1, price_wrong = ? WHERE id = ?",
                          (row["price"], listing_id))
         _reindex(conn, listing_id, merged["search_text"])
-        if changes.keys() & {"street", "house", "complex", "district"}:   # адрес поменялся — точку на карте ищем заново
-            conn.execute("UPDATE listings SET geo_status = 'pending' WHERE id = ? AND geo_status NOT IN ('manual', 'feed')", (listing_id,))
+        if changes.keys() & set(PLACE_FIELDS):
+            conn.execute("""UPDATE listings SET geo_status = 'pending', lat = NULL, lon = NULL, geo_src = NULL
+                            WHERE id = ? AND geo_status NOT IN ('manual', 'feed')""", (listing_id,))
         if row["source"] != "own" and changes.keys() & set(PLACE_FIELDS):
             # 16.11: агент поправил адрес/район объявления из чата — правка защищена от автоматики и повторов поста
             # (admin_fixed + admin_fields, как правка админа), а админ видит её в очереди «Поправил агент»
@@ -466,7 +478,7 @@ def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, d
                          (user["id"], json.dumps(adm, ensure_ascii=False), "district" in changes, listing_id))
         for k, v in changes.items():
             _log(conn, listing_id, user["id"], k, row[k], v)
-    _set_point(conn, user, row, data)
+    _set_point(conn, user, {**dict(row), **changes}, data)
     if status in ("sold", "active"):
         if status == "sold" and row["is_active"]:
             conn.execute("UPDATE listings SET is_active = 0, sold_at = ?, owner_user_id = ? WHERE id = ?",
@@ -486,71 +498,117 @@ def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, d
 POINT_BOX = (44.0, 37.0, 46.5, 41.5)   # Краснодарский край с запасом: юг, запад, север, восток
 
 
+def address_point(conn: sqlite3.Connection, street: str | None, house: str | None,
+                  settlement: str | None = None) -> tuple[float, float, str, str] | None:
+    from . import osmaddr
+
+    if not (street and osmaddr.house_key(house)[:1].isdigit()):
+        return None
+    hit = osmaddr.point(conn, street, house, settlement, exact=True)
+    return hit if hit and POINT_BOX[0] <= hit[0] <= POINT_BOX[2] and POINT_BOX[1] <= hit[1] <= POINT_BOX[3] else None
+
+
 def _set_point(conn, user, row, data: dict) -> None:
-    if "lat" not in data and "lon" not in data:
-        return
     old = [row["lat"], row["lon"], row["geo_status"], row["geo_src"]]
-    lat, lon = data.get("lat"), data.get("lon")
-    if lat in (None, "") and lon in (None, ""):   # «убрать мою точку» — найдём по адресу
-        if row["geo_src"] == "agent":
-            conn.execute("UPDATE listings SET lat = NULL, lon = NULL, geo_status = 'pending', geo_src = NULL WHERE id = ?", (row["id"],))
-            _log(conn, row["id"], user["id"], "point", old, None)
+    if "lat" in data or "lon" in data:
+        lat, lon = data.get("lat"), data.get("lon")
+        if lat in (None, "") and lon in (None, ""):
+            if row["geo_src"] != "agent":
+                return
+            point = (None, None, "pending", None)
+        else:
+            try:
+                lat, lon = round(float(lat), 6), round(float(lon), 6)
+            except (TypeError, ValueError):
+                return
+            if not (POINT_BOX[0] <= lat <= POINT_BOX[2] and POINT_BOX[1] <= lon <= POINT_BOX[3]):
+                return
+            point = (lat, lon, "manual", "agent")
+    elif data.get("locate_address") is True and row["geo_status"] not in ("manual", "feed"):
+        point = address_point(conn, row["street"], row["house"], row["settlement"])
+    else:
         return
-    try:
-        lat, lon = round(float(lat), 6), round(float(lon), 6)
-    except (TypeError, ValueError):
+    if point is None:
         return
-    if not (POINT_BOX[0] <= lat <= POINT_BOX[2] and POINT_BOX[1] <= lon <= POINT_BOX[3]):
-        return
-    if row["lat"] is not None and abs(row["lat"] - lat) < 1e-6 and abs(row["lon"] - lon) < 1e-6:
-        return
-    conn.execute("UPDATE listings SET lat = ?, lon = ?, geo_status = 'manual', geo_src = 'agent' WHERE id = ?", (lat, lon, row["id"]))
-    _log(conn, row["id"], user["id"], "point", old, [lat, lon, "manual", "agent"])
+    saved = conn.execute("""UPDATE listings SET lat = ?, lon = ?, geo_status = ?, geo_src = ? WHERE id = ?
+                            AND NOT (lat IS ? AND lon IS ? AND geo_status IS ? AND geo_src IS ?)""",
+                         (*point, row["id"], *point))
+    if saved.rowcount:
+        _log(conn, row["id"], user["id"], "point", old, list(point) if point[0] is not None else None)
 
 
 def create_own(conn: sqlite3.Connection, user: sqlite3.Row, data: dict) -> tuple[int | None, str]:
     """Свой объект: только с подпиской и подтверждённым номером. Живёт OWN_LISTING_DAYS дней."""
-    from .ingest import _price_m2, _reindex, make_search_text, make_title
+    from .ingest import _reindex, make_search_text, make_title
     if not accounts.has_access(user):
         return None, "Добавлять объекты можно с активной подпиской."
     phones = verified_phones(conn, user["id"])
     if not phones:
         return None, "Сначала подтвердите свой номер — он будет указан в объявлении."
-    if conn.execute("SELECT COUNT(*) FROM listings WHERE owner_user_id = ? AND source = 'own' AND first_seen > ?",
-                    (user["id"], int(time.time()) - DAY)).fetchone()[0] >= 20:
-        return None, "Не больше 20 новых объектов в сутки."
     t = data.get("type") if data.get("type") in ("flat", "room", "house", "land", "commercial") else None
-    price = _clean_price(data.get("price"), "rent" if data.get("deal") == "rent" else "sale")
+    deal = "rent" if data.get("deal") == "rent" else "sale"
+    price = _clean_price(data.get("price"), deal)
     if not t or not price:
         return None, "Укажите тип объекта и цену."
     if not any(str(data.get(k) or "").strip() for k in ("district", "complex", "street")):
         return None, "Укажите район, ЖК или улицу — без этого объект не найдут в поиске и на карте."
     now = int(time.time())
-    d = {"type": t, "deal": "rent" if data.get("deal") == "rent" else "sale", "rooms": None, "room_kind": None,
-         "area": None, "land": None, "floor": None, "floors": None, "price": price, "district": None, "complex": None,
-         "settlement": None, "street": None, "house": None, "description": None}
-    cur = conn.execute("""INSERT INTO listings (type, deal, price, title, phones, first_seen, last_seen, seen_count,
-                          is_active, source, owner_user_id, expires_at, search_text)
-                          VALUES (?,?,?,?,?,?,?,1,1,'own',?,?, '')""",
-                       (t, d["deal"], price, "Объект", json.dumps([phones[0]]), now, now, user["id"],
-                        now + config.OWN_LISTING_DAYS * DAY))
-    lid = cur.lastrowid
-    conn.commit()
-    ok, why = edit_listing(conn, user, lid, {k: v for k, v in data.items() if k in OWN_FIELDS + ("lat", "lon")})
-    if not ok:
-        conn.execute("DELETE FROM listings WHERE id = ?", (lid,))
-        conn.commit()
+    initial = dict.fromkeys(OWN_FIELDS)
+    initial.update(type=t, deal=deal, price=price, source="own", last_seen=now, is_active=1, rooms_mask=0, hot_enabled=1)
+    changes, why = _listing_changes(conn, initial, {**data, "deal": deal})
+    if why:
         return None, why
-    row = conn.execute("SELECT * FROM listings WHERE id = ?", (lid,)).fetchone()
-    if not row["title"] or row["title"] == "Объект":
-        title = make_title(dict(row))
-        st = make_search_text({**dict(row), "title": title})
-        conn.execute("UPDATE listings SET title = ?, search_text = ?, price_m2 = ? WHERE id = ?",
-                     (title, st, _price_m2(row["price"], row["area"]), lid))
-        _reindex(conn, lid, st)
-        conn.commit()
-    _log(conn, lid, user["id"], "create", None, "own")
-    conn.commit()
+    try:
+        photos = _draft_photos(data.get("photos", []))
+    except ValueError as error:
+        return None, str(error)
+    draft, _ = _own_market(conn, initial, changes, now)
+    draft.update(title=make_title(draft), phones=json.dumps(phones[:1]), first_seen=now, owner_user_id=user["id"],
+                 owner_edited_at=now, expires_at=now + config.OWN_LISTING_DAYS * DAY)
+    draft["search_text"] = make_search_text(draft)
+    def remove_unpublished(path):
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+
+    try:
+        with conn, ExitStack() as unpublished:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("""SELECT COUNT(*) FROM listings WHERE owner_user_id = ? AND source = 'own'
+                               AND first_seen > ?""", (user["id"], now - DAY)).fetchone()[0] >= 20:
+                return None, "Не больше 20 новых объектов в сутки."
+            if _too_many_edits(conn, user["id"]):
+                return None, "Слишком много правок за час — попробуйте позже."
+            columns = ", ".join(draft)
+            placeholders = ", ".join("?" for _ in draft)
+            lid = conn.execute(f"INSERT INTO listings ({columns}) VALUES ({placeholders})", tuple(draft.values())).lastrowid
+            if photos:
+                folder = Path(config.PHOTOS_DIR) / str(lid)
+                folder.mkdir(parents=True, exist_ok=True)
+                for name, raw in photos.items():
+                    path = folder / name
+                    try:
+                        with path.open("xb") as f:
+                            unpublished.callback(remove_unpublished, path)
+                            f.write(raw)
+                    except FileExistsError:
+                        if path.read_bytes() != raw:
+                            raise OSError("Conflicting photo on disk")
+                urls = [f"/photos/{lid}/{name}" for name in photos]
+                conn.execute("UPDATE listings SET photos = ? WHERE id = ?", (json.dumps(urls), lid))
+                for url in urls:
+                    _log(conn, lid, user["id"], "photo+", None, url)
+            _reindex(conn, lid, draft["search_text"])
+            for field, value in changes.items():
+                _log(conn, lid, user["id"], field, initial[field], value)
+            point = conn.execute("""SELECT id, lat, lon, geo_status, geo_src, street, house, settlement
+                                    FROM listings WHERE id = ?""", (lid,)).fetchone()
+            _set_point(conn, user, point, data)
+            _log(conn, lid, user["id"], "create", None, "own")
+            conn.commit()
+            unpublished.pop_all()
+    except OSError:
+        return None, "Не удалось сохранить фотографии. Попробуйте опубликовать ещё раз."
     return lid, "Объект добавлен."
 
 
@@ -659,6 +717,29 @@ def revert_edit(conn: sqlite3.Connection, edit_id: int) -> bool:
 _MAGIC = {b"\xff\xd8\xff": "jpg", b"\x89PNG": "png", b"RIFF": "webp"}
 
 
+def _photo_file(data_url: str) -> tuple[str, bytes]:
+    if not isinstance(data_url, str):
+        raise ValueError("Не получилось прочитать фото.")
+    try:
+        raw = base64.b64decode(data_url.split(",", 1)[-1], validate=False)
+    except (ValueError, TypeError) as error:
+        raise ValueError("Не получилось прочитать фото.") from error
+    ext = next((e for magic, e in _MAGIC.items() if raw.startswith(magic)), None)
+    if ext is None or not 1000 <= len(raw) <= 3_000_000:
+        raise ValueError("Нужна фотография JPEG, PNG или WebP до 3 МБ.")
+    return f"{hashlib.sha1(raw).hexdigest()[:16]}.{ext}", raw
+
+
+def _draft_photos(values) -> dict[str, bytes]:
+    if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+        raise ValueError("Не получилось прочитать список фотографий.")
+    if len(values) > config.MAX_PHOTOS:
+        raise ValueError(f"Не больше {config.MAX_PHOTOS} фото.")
+    if sum(map(len, values)) > MAX_DRAFT_PHOTO_DATA:
+        raise ValueError("Фотографии занимают слишком много места. Уменьшите их размер и попробуйте ещё раз.")
+    return dict(_photo_file(value) for value in values)
+
+
 def add_photo(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, data_url: str) -> tuple[list | None, str]:
     """Фото приходит из браузера уже уменьшенным (до 1600 px, JPEG) в виде data:-строки."""
     row = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
@@ -669,13 +750,9 @@ def add_photo(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, data
     if len(photos) >= config.MAX_PHOTOS:
         return None, f"Не больше {config.MAX_PHOTOS} фото."
     try:
-        raw = base64.b64decode(str(data_url).split(",", 1)[-1], validate=False)
-    except (ValueError, TypeError):
-        return None, "Не получилось прочитать фото."
-    ext = next((e for magic, e in _MAGIC.items() if raw.startswith(magic)), None)
-    if ext is None or len(raw) > 3_000_000 or len(raw) < 1000:
-        return None, "Нужна фотография JPEG/PNG до 3 МБ."
-    name = hashlib.sha1(raw).hexdigest()[:16] + "." + ext
+        name, raw = _photo_file(data_url)
+    except ValueError as error:
+        return None, str(error)
     folder = Path(config.PHOTOS_DIR) / str(listing_id)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / name).write_bytes(raw)

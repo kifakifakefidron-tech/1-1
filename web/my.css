@@ -57,10 +57,11 @@
 .my-grid2 > div[hidden], .my-f[hidden] { display: none; }
 .my-f { display: grid; gap: 6px; }
 .my-f > span { font: 600 11px/1 var(--body); letter-spacing: .09em; text-transform: uppercase; color: var(--ink-3); }
-.my-f input, .my-sec textarea { width: 100%; box-sizing: border-box; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--glass-line);
+.my-f input, .my-f select, .my-sec textarea { width: 100%; min-width: 0; box-sizing: border-box; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--glass-line);
   background: rgba(0, 0, 0, .16); color: var(--ink); font: 15px var(--body); }
 .my-sec textarea { resize: vertical; line-height: 1.5; }
-.my-f input:focus, .my-sec textarea:focus, .my-price input:focus { outline: none; border-color: rgba(227, 203, 143, .5); box-shadow: 0 0 0 3px rgba(227, 203, 143, .12); }
+.my-f select option { background: #0b3a39; }
+.my-f input:focus, .my-f select:focus, .my-sec textarea:focus, .my-price input:focus { outline: none; border-color: rgba(227, 203, 143, .5); box-shadow: 0 0 0 3px rgba(227, 203, 143, .12); }
 .my-f .combo { width: 100%; }
 .my-hint { margin: 0; font-size: 12.5px; color: var(--ink-3); }
 .my-ya { display: inline-flex; align-items: center; gap: 6px; color: var(--gold); font-size: 13px; text-decoration: none; }
@@ -82,6 +83,7 @@
 @media (hover: none) { .my-ph button { opacity: 1; } }
 .my-ph.add { display: grid; place-content: center; justify-items: center; gap: 4px; cursor: pointer; border: 1.5px dashed var(--glass-line-2); color: var(--ink-3); font-size: 12.5px; }
 .my-ph.add:hover { border-color: var(--gold); color: var(--gold); }
+.my-ph.add:disabled { cursor: default; opacity: .6; }
 .my-ph.add svg { width: 24px; height: 24px; }
 .my-drop { display: grid; gap: 8px; padding: 6px; border-radius: 18px; transition: background .2s, box-shadow .2s; }
 .my-drop.over { background: rgba(227, 203, 143, .08); box-shadow: inset 0 0 0 2px var(--gold); }
@@ -221,6 +223,8 @@
   background: linear-gradient(160deg, var(--gold-200), var(--gold-300)); border: 2px solid #0f2f2e; box-shadow: 0 6px 14px rgba(0, 0, 0, .35); cursor: grab; }
 .my-pin::after { content: ""; position: absolute; left: 50%; top: 50%; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; background: #0f2f2e; }
 .my-geo-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.my-coord-error { color: var(--ink); }
+.my-coord-error:empty { display: none; }
 .my-geo-acts:empty { display: none; }
 .my-geo-acts .chip { display: inline-flex; align-items: center; gap: 6px; }
 .my-geo-acts .chip svg { width: 14px; height: 14px; }

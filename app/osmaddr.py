@@ -160,7 +160,7 @@ def index(conn: sqlite3.Connection) -> dict:
 
 
 def point(conn: sqlite3.Connection, street: str | None, house: str | None,
-          settlement: str | None = None) -> tuple[float, float, str, str] | None:
+          settlement: str | None = None, *, exact: bool = False) -> tuple[float, float, str, str] | None:
     """(lat, lon, geo_status, geo_src) по справочнику или None."""
     idx = index(conn)
     s = idx["streets"].get(street_key(fix_street(conn, street) or street))
@@ -170,10 +170,12 @@ def point(conn: sqlite3.Connection, street: str | None, house: str | None,
     if city not in s["pts"]:
         return None   # улица есть, но в другом населённом пункте
     hk = house_key(house)
+    hit = s["houses"].get((city, hk)) if hk else None
+    if hit:
+        return hit[0], hit[1], "ok", "osm-house"
+    if exact:
+        return None
     if hk:
-        hit = s["houses"].get((city, hk))
-        if hit:
-            return hit[0], hit[1], "ok", "osm-house"
         b = _base(hk)
         if b is not None:
             near = [(abs(_base(h) - b), (lat, lon)) for (c, h), (lat, lon) in s["houses"].items()

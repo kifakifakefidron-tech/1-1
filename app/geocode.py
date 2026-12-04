@@ -176,6 +176,16 @@ def _district_from_map(conn: sqlite3.Connection, r, coords, src: str = "map") ->
         _reindex(conn, r["id"], st)
 
 
+def store_automatic_point(conn: sqlite3.Connection, row: sqlite3.Row, point) -> bool:
+    """Сохраняем результат, пока адрес и состояние точки совпадают со снимком для поиска."""
+    updated = conn.execute("""UPDATE listings SET lat = ?, lon = ?, geo_status = ?, geo_src = ?
+                              WHERE id = ? AND is_active = 1 AND geo_status IS ? AND geo_src IS ?
+                              AND street IS ? AND house IS ? AND settlement IS ? AND district IS ? AND complex IS ?""",
+                           (*point, row["id"], row["geo_status"], row["geo_src"],
+                            row["street"], row["house"], row["settlement"], row["district"], row["complex"]))
+    return bool(updated.rowcount)
+
+
 def run(conn: sqlite3.Connection, limit: int = 30) -> int:
     if config.GEOCODER != "nominatim":
         return 0
@@ -204,21 +214,21 @@ def run(conn: sqlite3.Connection, limit: int = 30) -> int:
             q, quality = next(iter(candidates(r)), (None, None))
             coords = lookup(conn, q) if q and quality == "ok" else None
             if coords and known.plausible(r, *coords):
-                conn.execute("UPDATE listings SET lat=?, lon=?, geo_status='ok', geo_src='geocoder' WHERE id=?", (*coords, r["id"]))
-                if not r["district"]:
+                saved = store_automatic_point(conn, r, (*coords, "ok", "geocoder"))
+                if saved and not r["district"]:
                     _district_from_map(conn, r, coords)
                 conn.commit()
-                done += 1
+                done += int(saved)
                 continue
             coords = None
             hit = known.point(r)
         if hit:
-            conn.execute("UPDATE listings SET lat=?, lon=?, geo_status=?, geo_src=? WHERE id=?", (*hit, r["id"]))
-            if not r["district"] and not r["settlement"]:
+            saved = store_automatic_point(conn, r, hit)
+            if saved and not r["district"] and not r["settlement"]:
                 from .placehints import HINT_SRC
                 _district_from_map(conn, r, hit[:2], HINT_SRC.get(hit[3], "map"))
             conn.commit()
-            done += 1
+            done += int(saved)
             continue
         center = known.district_center(r["district"]) if r["district"] and not r["settlement"] else None
         for q, quality in candidates(r):
@@ -237,12 +247,11 @@ def run(conn: sqlite3.Connection, limit: int = 30) -> int:
                 status = quality if src == "geocoder" else "approx"
                 break
             status = "none"
-        conn.execute("UPDATE listings SET lat=?, lon=?, geo_status=?, geo_src=? WHERE id=?",
-                     (coords[0] if coords else None, coords[1] if coords else None, status, src, r["id"]))
-        if coords and status == "ok" and not r["district"]:
+        saved = store_automatic_point(conn, r, (*(coords or (None, None)), status, src))
+        if saved and coords and status == "ok" and not r["district"]:
             _district_from_map(conn, r, coords)
         conn.commit()
-        done += 1
+        done += int(saved)
     return done
 
 

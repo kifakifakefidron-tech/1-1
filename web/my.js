@@ -13,6 +13,7 @@
   const hotLabel = (hot) => hot === "drop" ? "Снижение" : hot === "market" ? "Горячее" : "";
   let data = null, meta = {}, complexes = [], tab = "all", waitTimer = 0, q = "";
   let pendingVideo, saving = false;  // undefined — без изменений, null — удалить, File — загрузить
+  let preparingPhotos = false;
   const plural = (n, a, b, c) => { const m = Math.abs(n) % 100, d = m % 10; return m > 10 && m < 20 ? c : d === 1 ? a : d > 1 && d < 5 ? b : c; };
 
   async function call(url, body, method) {
@@ -154,7 +155,8 @@
 
   // ════════════ /my/edit — новый объект или правка ════════════
   let o = null, own = false, isNew = false, hotCheck = null;
-  let pt = null, ptDirty = false, geoMap = null, geoMarker = null, leafletP = null;   // 10.11: точка на карте от агента
+  let pt = null, pointMode = "saved", coordsEdited = false, addressCheck = null;
+  let geoMap = null, geoMarker = null, leafletP = null;
   function priceValue(x) {
     if (!x.price) return "";
     return x.deal !== "rent" ? String(+(x.price / 1e6).toFixed(3)).replace(".", ",") : String(x.price);
@@ -184,6 +186,14 @@
               <div data-show="house land">${fieldHTML("land", "Участок, соток", o.land, 'inputmode="decimal" placeholder="например 6"')}</div>
               <div data-show="flat room commercial">${fieldHTML("floor", "Этаж", o.floor, 'inputmode="numeric"')}</div>
               <div data-show="flat room commercial house">${fieldHTML("floors", "Этажей в доме", o.floors, 'inputmode="numeric"')}</div>
+              <label class="my-f" data-show="flat room house commercial"><span>Ремонт</span>
+                <select name="own_repair" aria-describedby="myRepairHint">
+                  <option value="">Не указано</option>
+                  <option value="yes" ${o.own_repair === "yes" ? "selected" : ""}>С ремонтом</option>
+                  <option value="no" ${o.own_repair === "no" ? "selected" : ""}>Без ремонта</option>
+                </select>
+                <small class="my-hint" id="myRepairHint">Если оставить поле пустым, сервис определит состояние по описанию.</small>
+              </label>
             </div>
           </section>
           <section class="my-sec"><h3><b>3</b>Где</h3>
@@ -194,7 +204,6 @@
               ${fieldHTML("street", "Улица", o.street, 'placeholder="например Красная"')}
               ${fieldHTML("house", "Дом", o.house, 'placeholder="например 176/2"')}
             </div>
-            <a class="my-ya" data-ya href="https://yandex.ru/maps/35/krasnodar/" target="_blank" rel="noopener">${ic("search")}Проверить адрес в Яндекс Картах ↗</a>
             ${geoHTML()}
           </section>` : ""}
           <section class="my-sec"><h3><b>${own ? 4 : 1}</b>Цена</h3>
@@ -211,7 +220,7 @@
               <button type="button" class="my-ai" id="myAi">${ic("sparkle")}Написать красиво</button></div>
             <div class="my-ai-box" id="myAiBox" hidden></div>
           </section>
-          <section class="my-sec"><h3><b>${own ? 6 : 3}</b>Фото</h3>${isNew ? `<p class="my-hint">Фото можно будет добавить сразу после публикации — мы откроем этот же объект.</p>` : photosHTML()}</section>
+          <section class="my-sec"><h3><b>${own ? 6 : 3}</b>Фото</h3>${photosHTML()}</section>
           ${own ? "" : `<section class="my-sec"><h3><b>4</b>Где</h3>
             <p class="my-hint">Сервис неверно понял адрес или район? Поправьте — объект сразу будет искаться по-новому,
               а повторы этого поста в чатах вашу правку не перебьют. Правку проверит администратор.</p>
@@ -221,7 +230,6 @@
               ${fieldHTML("street", "Улица", o.street, 'placeholder="например Красная"')}
               ${fieldHTML("house", "Дом", o.house, 'placeholder="например 176/2"')}
             </div>
-            <a class="my-ya" data-ya href="https://yandex.ru/maps/35/krasnodar/" target="_blank" rel="noopener">${ic("search")}Проверить адрес в Яндекс Картах ↗</a>
             ${geoHTML()}</section>`}
           <section class="my-sec"><h3><b>${own ? 7 : 5}</b>Видео</h3>
             <div class="my-video-controls" id="myVideoControls">${videoControlsHTML()}</div>
@@ -236,13 +244,21 @@
           ${!isNew ? `<button type="button" class="chip my-status" data-status="${o.is_active ? "sold" : "active"}" data-id="${o.id}">${o.is_active ? "Продано · снять с сайта" : "Вернуть на сайт"}</button>` : ""}
         </aside>
       </div>`;
-    bindEdit();
     initGeo();
+    bindEdit();
   }
   // ── точка на карте: нажать на карту — поставить, метку можно перетащить; карта чистая (без флажка и надписей Leaflet) ──
   function geoHTML() {
-    return `<div class="my-geo"><p class="my-geo-l">${ic("pin")}<span id="myGeoHint"></span></p>
+    return `<div class="my-geo">
+      <a class="my-ya" id="myYandex" href="https://yandex.ru/maps/35/krasnodar/" target="_blank" rel="noopener">${ic("search")}Проверить адрес в Яндекс Картах ↗</a>
+      <p class="my-hint">В Яндекс Картах найдите дом и скопируйте координаты. Обе можно вставить сразу в поле «Широта».</p>
+      <p class="my-geo-l">${ic("pin")}<span id="myGeoHint" role="status"></span></p>
       <div class="my-map" id="myMap" role="application" aria-label="Карта: нажмите, чтобы поставить точку"></div>
+      <div class="my-grid2">
+        <label class="my-f"><span>Широта</span><input id="myLatitude" inputmode="decimal" placeholder="45.035500" aria-describedby="myCoordError"></label>
+        <label class="my-f"><span>Долгота</span><input id="myLongitude" inputmode="decimal" placeholder="38.975300" aria-describedby="myCoordError"></label>
+      </div>
+      <p class="my-hint my-coord-error" id="myCoordError" role="status"></p>
       <div class="my-geo-acts" id="myGeoActs"></div></div>`;
   }
   function loadLeaflet() {
@@ -260,31 +276,143 @@
   function geoState() {
     const hint = $("myGeoHint"), acts = $("myGeoActs");
     if (!hint) return;
-    const approx = !ptDirty && ["street", "district", "complex"].includes(o.geo_level);
-    hint.textContent = !pt ? "Нажмите на карту там, где дом, — так объект встанет на карте поиска точно."
-      : ptDirty ? "Точка поставлена — сохраните объект. Если неточно — перетащите метку."
-      : approx ? "Сейчас точка примерная (по улице, ЖК или району). Нажмите на нужный дом, чтобы уточнить."
-      : "Точка на месте. Если неточно — перетащите метку или нажмите на нужный дом.";
-    acts.innerHTML = (ptDirty ? `<button type="button" class="chip" data-geo="undo">${ic("x")}Отменить</button>` : "")
-      + (!ptDirty && o.geo_mine ? `<button type="button" class="chip" data-geo="clear">${ic("trash")}Убрать мою точку</button>` : "");
+    const messages = {
+      manual: "Точка указана вручную. Метку можно перетащить.",
+      clear: "Ручная точка будет удалена при сохранении.",
+      address: "Метка поставлена по улице и номеру дома. При необходимости уточните её.",
+    };
+    const message = coordsEdited ? "Поставьте метку по введённым координатам."
+      : messages[pointMode] || addressCheck?.message || (pt
+        ? (o.geo_level === "house" ? "Точка на карте. Нажмите на карту или перетащите метку, чтобы уточнить."
+          : "Примерная точка. Нажмите на нужный дом или введите координаты.")
+        : "Укажите улицу и дом для поиска. Точку также можно поставить на карте.");
+    if (hint.textContent !== message) hint.textContent = message;
+    const undo = coordsEdited || ["manual", "clear"].includes(pointMode);
+    acts.innerHTML = `<button type="button" class="chip" data-geo="coords">Поставить по координатам</button>`
+      + (undo ? `<button type="button" class="chip" data-geo="undo">${ic("x")}Отменить правку точки</button>` : "")
+      + (!undo && o.geo_mine ? `<button type="button" class="chip" data-geo="clear">${ic("trash")}Убрать мою точку</button>` : "");
   }
   function placeMarker(lat, lon) {
     if (!geoMarker) {
       geoMarker = L.marker([lat, lon], { draggable: true, keyboard: false,
         icon: L.divIcon({ className: "my-pin-wrap", html: '<span class="my-pin"></span>', iconSize: [30, 30], iconAnchor: [15, 30] }) }).addTo(geoMap);
-      geoMarker.on("dragend", () => { const p = geoMarker.getLatLng(); setPt(p.lat, p.lng); });
+      geoMarker.on("dragend", () => { const p = geoMarker.getLatLng(); manualPoint(p.lat, p.lng); });
     } else geoMarker.setLatLng([lat, lon]);
   }
-  function setPt(lat, lon) {
-    pt = { lat: +lat.toFixed(6), lon: +lon.toFixed(6) };
-    ptDirty = true;
+  function cancelAddressCheck() {
+    clearTimeout(addressCheck?.timer);
+    addressCheck = null;
+  }
+  const savedPoint = () => o.lat != null && o.lon != null ? { lat: o.lat, lon: o.lon } : null;
+  function syncPoint(zoom = false) {
+    if (!coordsEdited) {
+      $("myLatitude").value = pt ? pt.lat.toFixed(6) : "";
+      $("myLongitude").value = pt ? pt.lon.toFixed(6) : "";
+    }
+    if (geoMap && pt) {
+      placeMarker(pt.lat, pt.lon);
+      if (zoom) geoMap.setView([pt.lat, pt.lon], Math.max(geoMap.getZoom(), 17));
+    } else if (geoMarker) {
+      geoMarker.remove();
+      geoMarker = null;
+    }
     geoState();
+  }
+  function restorePoint() {
+    cancelAddressCheck();
+    pointMode = "saved";
+    coordsEdited = false;
+    pt = savedPoint();
+    $("myCoordError").textContent = "";
+    syncPoint(true);
+  }
+  function manualPoint(lat, lon, zoom = false) {
+    const [south, west, north, east] = data.point_box;
+    if (!(south <= lat && lat <= north && west <= lon && lon <= east)) {
+      $("myCoordError").textContent = "Проверьте широту и долготу. Точка должна быть в пределах региона работы сервиса.";
+      syncPoint();
+      return false;
+    }
+    cancelAddressCheck();
+    pointMode = "manual";
+    coordsEdited = false;
+    pt = { lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) };
+    $("myCoordError").textContent = "";
+    syncPoint(zoom);
     updatePreview();
+    return true;
+  }
+  function applyCoordinates() {
+    const read = (id) => {
+      const value = $(id).value.trim().replace(",", ".");
+      return /^[+-]?\d+(?:\.\d+)?$/.test(value) ? Number(value) : NaN;
+    };
+    return manualPoint(read("myLatitude"), read("myLongitude"), true);
+  }
+  function coordinateInput() {
+    cancelAddressCheck();
+    coordsEdited = true;
+    $("myCoordError").textContent = "";
+    geoState();
+  }
+  function pasteCoordinates(e) {
+    if (!["myLatitude", "myLongitude"].includes(e.target.id)) return;
+    const value = e.clipboardData.getData("text").trim();
+    const pair = value.match(/^([+-]?\d+(?:[.,]\d+)?)(?:\s*;\s*|,\s+|\s+)([+-]?\d+(?:[.,]\d+)?)$/)
+      || value.match(/^([+-]?\d+\.\d+),([+-]?\d+\.\d+)$/);
+    if (!pair) return;
+    e.preventDefault();
+    $("myLatitude").value = pair[1];
+    $("myLongitude").value = pair[2];
+    coordinateInput();
+    applyCoordinates();
+  }
+  function addressChanged(street, house) {
+    return street !== (o.street || "").trim() || house !== (o.house || "").trim();
+  }
+  function updateAddressPoint() {
+    const f = $("myForm");
+    const [street, house, complex, district] = ["street", "house", "complex", "district"].map((k) => f.elements[k].value.trim());
+    const city = o.settlement || "Краснодар";
+    const q = street ? `${city}, ${street} ${house}` : complex ? `${city}, ЖК ${complex}` : [city, district].filter(Boolean).join(", ");
+    $("myYandex").href = `https://yandex.ru/maps/35/krasnodar/?text=${encodeURIComponent(q.trim())}`;
+    if (coordsEdited || o.geo_locked || ["manual", "clear"].includes(pointMode)) return;
+    const key = JSON.stringify([o.id, street, house]);
+    if (addressCheck?.key === key) return;
+    cancelAddressCheck();
+    const check = addressCheck = { key, message: "" };
+    const changed = addressChanged(street, house);
+    pt = changed ? null : savedPoint();
+    pointMode = "saved";
+    if (street && /^\d/.test(house) && (changed || o.geo_level !== "house")) {
+      check.message = "Ищем дом по адресу…";
+      check.timer = setTimeout(async () => {
+        const query = new URLSearchParams({ street, house });
+        if (o.id) query.set("id", o.id);
+        try {
+          const r = await call(`/api/listings/address-point?${query}`);
+          if (addressCheck !== check || !f.isConnected) return;
+          if (r.ok && r.data.point) {
+            pt = r.data.point;
+            pointMode = "address";
+          }
+          check.message = !r.ok ? "Не удалось проверить адрес. Можно указать точку вручную."
+            : pt && pointMode === "address" ? "" : "Точный дом не найден. Проверьте адрес в Яндекс Картах или укажите точку вручную.";
+        } catch {
+          if (addressCheck !== check || !f.isConnected) return;
+          check.message = "Не удалось проверить адрес. Можно указать точку вручную.";
+        }
+        syncPoint(pointMode === "address");
+        updatePreview();
+      }, 450);
+    }
+    syncPoint();
   }
   async function initGeo() {
-    geoMap = null; geoMarker = null; ptDirty = false;
-    pt = o.lat && o.lon ? { lat: o.lat, lon: o.lon } : null;
-    geoState();
+    geoMap?.remove();
+    geoMap = null;
+    geoMarker = null;
+    restorePoint();
     const box = $("myMap");
     if (!box) return;
     try { await loadLeaflet(); } catch { box.innerHTML = `<p class="my-hint">Карта не загрузилась — проверьте интернет и обновите страницу.</p>`; return; }
@@ -294,30 +422,33 @@
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 }).addTo(geoMap);
     L.control.attribution({ prefix: false }).addAttribution("© OpenStreetMap").addTo(geoMap);   // подпись OSM обязательна по их правилам
     if (pt) placeMarker(pt.lat, pt.lon);
-    geoMap.on("click", (e) => { placeMarker(e.latlng.lat, e.latlng.lng); setPt(e.latlng.lat, e.latlng.lng); });
+    geoMap.on("click", (e) => manualPoint(e.latlng.lat, e.latlng.lng));
     setTimeout(() => geoMap && geoMap.invalidateSize(), 60);
   }
   document.addEventListener("click", (e) => {
     const b = e.target.closest("[data-geo]");
-    if (!b || !geoMap) return;
+    if (!b) return;
+    if (b.dataset.geo === "coords") { applyCoordinates(); return; }
     if (b.dataset.geo === "undo") {
-      ptDirty = false;
-      pt = o.lat && o.lon ? { lat: o.lat, lon: o.lon } : null;
-      if (pt) { placeMarker(pt.lat, pt.lon); geoMap.setView([pt.lat, pt.lon], Math.max(geoMap.getZoom(), 16)); }
-      else if (geoMarker) { geoMarker.remove(); geoMarker = null; }
+      restorePoint();
+      updateAddressPoint();
     } else if (b.dataset.geo === "clear") {
-      pt = null; ptDirty = true;
-      if (geoMarker) { geoMarker.remove(); geoMarker = null; }
+      cancelAddressCheck();
+      pt = null;
+      pointMode = "clear";
+      syncPoint();
     }
-    geoState();
     updatePreview();
   });
   function photosHTML() {
-    const list = (o.photos || []).map((u, i) => `<div class="my-ph"><img src="${esc(u)}" alt="">${i === 0 ? `<em>Обложка</em>` : ""}
-      <button type="button" data-photo-del="${esc(u)}" aria-label="Удалить фото">${ic("x")}</button></div>`).join("");
+    const photos = o.photos || [], busy = saving || preparingPhotos;
+    const full = photos.length >= data.max_photos;
+    const list = photos.map((u, i) => `<div class="my-ph"><img src="${esc(u)}" alt="">${i === 0 ? `<em>Обложка</em>` : ""}
+      <button type="button" data-photo-del="${i}" aria-label="Удалить фото ${i + 1}" ${busy ? "disabled" : ""}>${ic("x")}</button></div>`).join("");
     return `<div class="my-drop" id="myDrop"><div class="my-phs">${list}
-        <label class="my-ph add"><input type="file" accept="image/*" multiple hidden id="myFiles">${ic("plus")}<span>Добавить</span></label></div>
-      <p class="my-hint">${(o.photos || []).length} из ${data.max_photos} · можно перетащить фото сюда с компьютера. Первое — обложка.</p></div>`;
+        <input type="file" accept="image/*" multiple hidden id="myFiles" ${busy || full ? "disabled" : ""}>
+        <button type="button" class="my-ph add" data-photo-pick ${busy || full ? "disabled" : ""}>${ic("plus")}<span>Добавить фото</span></button></div>
+      <p class="my-hint">${photos.length} из ${data.max_photos} · Перетащите фото сюда или выберите файлы. Первое фото станет обложкой.</p></div>`;
   }
   function videoControlsHTML() {
     const current = o.video_url && pendingVideo !== null;
@@ -339,6 +470,7 @@
     const f = $("myForm");
     const values = Object.fromEntries(new FormData(f).entries());
     if (f.elements.hot_enabled) values.hot_enabled = f.elements.hot_enabled.checked;
+    if (values.type === "land") values.own_repair = "";
     return values;
   }
   function paintHot(check) {
@@ -366,7 +498,8 @@
   function checkHot(v, price) {
     const form = $("myForm");
     const input = { id: o.id || null, type: v.type, deal: v.deal, price: v.price, rooms: v.rooms,
-      area: v.area, district: v.district, complex: v.complex };
+      area: v.area, district: v.district, complex: v.complex, own_repair: v.own_repair,
+      description: v.own_repair ? "" : v.description };
     const key = JSON.stringify(input);
     if (hotCheck?.form !== form || hotCheck.key !== key) {
       clearTimeout(hotCheck?.timer);
@@ -427,10 +560,20 @@
     const f = $("myForm");
     if (own) showFor(f.type.value);
     if (window.Combo && f.district) {   // 16.11: и у объявлений из чатов — район и ЖК из подсказок
-      Combo(f.district, { options: () => (meta.districts || []).map((d) => ({ value: d })), onPick: updatePreview });
-      Combo(f.complex, { options: () => complexes.map((c) => ({ value: c.name, meta: `${c.n}` })), onPick: updatePreview });
+      const onPick = () => { updateAddressPoint(); updatePreview(); };
+      Combo(f.district, { options: () => (meta.districts || []).map((d) => ({ value: d })), onPick });
+      Combo(f.complex, { options: () => complexes.map((c) => ({ value: c.name, meta: `${c.n}` })), onPick });
     }
-    f.addEventListener("input", updatePreview);
+    const isCoordinate = (el) => el.id === "myLatitude" || el.id === "myLongitude";
+    f.addEventListener("input", (e) => {
+      if (isCoordinate(e.target)) { coordinateInput(); return; }
+      if (["street", "house", "district", "complex"].includes(e.target.name)) updateAddressPoint();
+      updatePreview();
+    });
+    f.addEventListener("paste", pasteCoordinates);
+    f.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && isCoordinate(e.target)) { e.preventDefault(); applyCoordinates(); }
+    });
     f.addEventListener("submit", (e) => { e.preventDefault(); save(); });
     f.addEventListener("change", (e) => {
       if (e.target.id !== "myVideoFile") return;
@@ -445,6 +588,7 @@
       refreshVideoControls();
     });
     bindPhotos();
+    updateAddressPoint();
     updatePreview();
   }
   function bindPhotos() {
@@ -484,20 +628,31 @@
     const btn = document.querySelector(".my-save");
     btn.disabled = !!text;
     btn.textContent = text || (isNew ? "Опубликовать" : "Сохранить");
-    document.querySelectorAll("#myVideoControls input, #myVideoControls button, [name=kinescope_url], .my-status")
+    document.querySelectorAll("#myVideoControls input, #myVideoControls button, [name=kinescope_url], .my-status, [data-photo-del]")
       .forEach((el) => { el.disabled = !!text; });
+    document.querySelectorAll("#myFiles, [data-photo-pick]").forEach((el) => {
+      el.disabled = !!text || (o.photos || []).length >= data.max_photos;
+    });
   }
   async function save() {
-    if (saving) return;
+    if (saving || preparingPhotos) return;
     $("myErr").hidden = true;
+    if (coordsEdited && !applyCoordinates()) return;
     const fd = formVals();
+    const street = fd.street.trim(), house = fd.house.trim();
     // Для объявления из чатов отправляем только редактируемые поля.
     if (!own) for (const k of Object.keys(fd)) {
       const place = ["district", "complex", "street", "house"].includes(k);
       if (!["price", "description", "kinescope_url"].includes(k) && !(place && String(fd[k] ?? "").trim() !== String(o[k] ?? "").trim())) delete fd[k];
     }
-    if (ptDirty) { fd.lat = pt ? pt.lat : ""; fd.lon = pt ? pt.lon : ""; }
+    if (["manual", "clear"].includes(pointMode)) {
+      fd.lat = pt ? pt.lat : "";
+      fd.lon = pt ? pt.lon : "";
+    } else if (!o.geo_locked && street && house && (isNew || addressChanged(street, house) || o.geo_level !== "house")) {
+      fd.locate_address = true;
+    }
     const creating = isNew;
+    if (creating && o.photos.length) fd.photos = o.photos.slice();
     let saved = false;
     saving = true;
     savingState("Сохраняем…");
@@ -512,9 +667,8 @@
       } else {
         o = data.items.find((x) => x.id === o.id) || o;
         $("myForm").elements.kinescope_url.value = o.kinescope_url || "";
-        ptDirty = false;
-        pt = o.lat && o.lon ? { lat: o.lat, lon: o.lon } : null;
-        geoState();
+        restorePoint();
+        updateAddressPoint();
         updatePreview();
       }
       if (pendingVideo !== undefined) {
@@ -533,7 +687,7 @@
         pendingVideo = undefined;
         refreshVideoControls();
       }
-      toast(creating ? "Объект опубликован — можно добавить фото" : "Сохранено");
+      toast(creating ? "Объект опубликован" : "Сохранено");
     } catch {
       saveError(saved ? "Объявление сохранено. Изменение видео не подтверждено. Попробуйте ещё раз."
         : "Не получилось сохранить. Проверьте соединение и попробуйте ещё раз.");
@@ -542,32 +696,75 @@
       savingState();
     }
   }
-  function shrink(file) {
+  function shrink(file, limit = 4000000) {
     return new Promise((resolve, reject) => {
       const img = new Image();
+      const original = URL.createObjectURL(file);
       img.onload = () => {
-        const k = Math.min(1, 1600 / Math.max(img.width, img.height));
-        const c = document.createElement("canvas");
-        c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
-        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-        URL.revokeObjectURL(img.src);
-        resolve(c.toDataURL("image/jpeg", 0.85));
+        try {
+          const c = document.createElement("canvas");
+          const ctx = c.getContext("2d");
+          for (let side = 1600; side >= 320; side *= 0.8) {
+            const scale = Math.min(1, side / Math.max(img.naturalWidth, img.naturalHeight));
+            c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+            c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+            ctx.drawImage(img, 0, 0, c.width, c.height);
+            const photo = c.toDataURL("image/jpeg", 0.85);
+            if (photo.length <= limit) {
+              if (photo.length < 1359) throw new Error("Выберите фото большего размера.");
+              resolve(photo);
+              return;
+            }
+          }
+          throw new Error("Фото слишком большое. Выберите файл меньшего размера.");
+        } catch (error) {
+          reject(error);
+        } finally {
+          URL.revokeObjectURL(original);
+        }
       };
-      img.onerror = () => reject(new Error("bad image"));
-      img.src = URL.createObjectURL(file);
+      img.onerror = () => {
+        URL.revokeObjectURL(original);
+        reject(new Error("Не получилось открыть фото. Попробуйте JPEG или PNG."));
+      };
+      img.src = original;
     });
   }
   async function addPhotos(files) {
-    for (const [i, f] of files.entries()) {
-      toast(`Загружаем фото ${i + 1} из ${files.length}…`, 8000);
-      let url;
-      try { url = await shrink(f); } catch { toast("Этот файл не похож на фото"); continue; }
-      const r = await call(`/api/agent/listings/${o.id}/photos`, { data: url });
-      if (!r.ok) { toast(r.data.detail || "Фото не загрузилось"); break; }
-      o.photos = r.data.photos;
+    if (saving || preparingPhotos || !files.length) return;
+    const target = o, draft = isNew;
+    const remaining = Math.max(0, data.max_photos - (target.photos || []).length);
+    const selected = files.slice(0, remaining);
+    if (!selected.length) { toast(`Не больше ${data.max_photos} фото.`); return; }
+    let problem = selected.length < files.length ? `Выбрали первые ${remaining} фото. Лимит по карточке — ${data.max_photos}.` : "";
+    const budget = draft ? Math.min(4000000, Math.floor(data.max_draft_photo_data / data.max_photos)) : undefined;
+    preparingPhotos = true;
+    savingState(draft ? "Подготавливаем фото…" : "Загружаем фото…");
+    try {
+      for (const file of selected) {
+        let photo;
+        try { photo = await shrink(file, budget); } catch (error) { problem = error.message; continue; }
+        if (o !== target || !$("myDrop")) return;
+        if (draft) {
+          if (!target.photos.includes(photo)) target.photos.push(photo);
+        } else {
+          const r = await call(`/api/agent/listings/${target.id}/photos`, { data: photo });
+          if (o !== target || !$("myDrop")) return;
+          if (!r.ok) { problem = r.data.detail || "Фото не загрузилось."; break; }
+          target.photos = r.data.photos;
+        }
+        refreshPhotos();
+      }
+    } catch {
+      problem = "Не получилось загрузить фото. Проверьте соединение.";
+    } finally {
+      preparingPhotos = false;
+      if (o === target && $("myDrop")) {
+        savingState();
+        refreshPhotos();
+        if (problem) toast(problem, 5000);
+      }
     }
-    toast("Фото сохранены");
-    refreshPhotos();
   }
   function refreshPhotos() {
     const sec = $("myDrop").parentElement;
@@ -613,13 +810,6 @@
 
   // ─── нажатия ───
   document.addEventListener("click", async (e) => {
-    const ya = e.target.closest("a[data-ya]");
-    if (ya) {
-      const f = $("myForm"), v = (n) => (f && f[n] ? f[n].value.trim() : "");
-      const q = v("street") ? `Краснодар, ${v("street")} ${v("house")}` : v("complex") ? `ЖК ${v("complex")}, Краснодар` : `${v("district")} Краснодар`;
-      ya.href = `https://yandex.ru/maps/35/krasnodar/?text=${encodeURIComponent(q.trim())}`;
-      return;
-    }
     const t = e.target.closest("button");
     if (!t) return;
     if (t.id === "myAi" || t.hasAttribute("data-ai-again")) { writeNice(); return; }
@@ -646,9 +836,20 @@
       try { await navigator.clipboard.writeText(t.dataset.copy); toast("Скопировано"); } catch { toast(t.dataset.copy, 5000); }
       return;
     }
-    if (t.dataset.photoDel) {
+    if (t.hasAttribute("data-photo-pick")) {
+      $("myFiles").click();
+      return;
+    }
+    if (t.hasAttribute("data-photo-del")) {
+      if (saving || preparingPhotos) return;
+      const index = Number(t.dataset.photoDel);
+      if (isNew) {
+        o.photos.splice(index, 1);
+        refreshPhotos();
+        return;
+      }
       if (!confirm("Удалить это фото?")) return;
-      const r = await call(`/api/agent/listings/${o.id}/photos`, { url: t.dataset.photoDel }, "DELETE");
+      const r = await call(`/api/agent/listings/${o.id}/photos`, { url: o.photos[index] }, "DELETE");
       if (!r.ok) { toast(r.data.detail || "Не получилось."); return; }
       o.photos = r.data.photos; refreshPhotos(); return;
     }

@@ -229,8 +229,8 @@ def fill_points(conn: sqlite3.Connection, known: Known | None = None) -> int:
         if hit and (r["lat"], r["lon"]) != hit[:2]:
             if n and n % 200 == 0:
                 conn.commit()   # 17.11: не держать базу занятой весь проход
-            conn.execute("UPDATE listings SET lat = ?, lon = ?, geo_status = ?, geo_src = ? WHERE id = ?",
-                         (*hit, r["id"]))
+            if not geocode.store_automatic_point(conn, r, hit):
+                continue
             # 16.11: угол / ориентир / ваше объяснение, а района нет — район по нарисованному контуру под точкой
             dsrc = placehints.HINT_SRC.get(hit[3])
             if dsrc and not r["district"] and not r["settlement"] and not r["admin_fixed"] and r["source"] != "own":
