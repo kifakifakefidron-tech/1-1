@@ -9,6 +9,7 @@ from .rules import mask_phones
 LABELS = ("repeat", "diff", "market")
 REQUIRED = 300
 CONFIDENCE = 0.75
+OFFER_CONFIDENCE = 0.70
 LESSON_LIMIT = 600
 FIELDS = {
     "address": ("населённый пункт", "ЖК", "улица", "дом и корпус", "номер квартиры"),
@@ -32,7 +33,7 @@ def progress(conn, reviewer_id: int | None = None) -> dict:
     else:
         counts = by_reviewer.get(reviewer_id, dict.fromkeys(LABELS, 0))
     return {"counts": counts, "required": REQUIRED, "ready": ready,
-            "confidence": CONFIDENCE}
+            "confidence": CONFIDENCE, "offer_confidence": OFFER_CONFIDENCE}
 
 
 def agreement(conn, reviewer_id: int | None = None) -> dict:

@@ -82,7 +82,7 @@ def test_reordered_collage_joins_a_group_after_the_photo_arrives(conn, monkeypat
     b = listing(conn, "79000000002", house="55к8", floor=7, media=(), price=3950000)
     c = listing(conn, "79000000003", house="55", floor=None, media=(), price=3900000)
     conn.execute("UPDATE listings SET area=23 WHERE id IN (?,?)", (a, b))
-    conn.execute("UPDATE listings SET area=21,floors=NULL WHERE id=?", (c,))
+    conn.execute("UPDATE listings SET area=22,floors=NULL WHERE id=?", (c,))
     conn.execute("INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id) VALUES (?,?,'offer_review','market',1,7)", (a, b))
 
     rng = np.random.default_rng(14)
@@ -137,7 +137,7 @@ def test_shared_floorplan_does_not_count_as_two_interior_frames(monkeypatch, tmp
     assert not offer_photos.frames(["/photos/1/0000000000000001.jpg"])
 
 
-def test_deepseek_at_75_percent_adds_ambiguous_offer_with_partial_address_to_group(conn, monkeypatch):
+def test_deepseek_at_70_percent_adds_ambiguous_offer_with_partial_address_to_group(conn, monkeypatch):
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
     monkeypatch.setattr(dup_learning, "REQUIRED", 1)
     conn.executemany("""INSERT INTO dup_pairs(a,b,kind,status,created_at,user_id)
@@ -145,14 +145,16 @@ def test_deepseek_at_75_percent_adds_ambiguous_offer_with_partial_address_to_gro
     a = listing(conn, "79000000001", house="55к8", floor=7)
     b = listing(conn, "79000000002", house="55к8", floor=7)
     c = listing(conn, "79000000003", house="55", floor=None, media=(), price=6900000)
-    conn.execute("UPDATE listings SET area=52,floors=NULL WHERE id=?", (c,))
+    conn.execute("UPDATE listings SET area=53,floors=NULL WHERE id=?", (c,))
     assert set(offers.groups(conn)) == {a, b}  # группа уже найдена прежней проверкой по фото
     pid = conn.execute("INSERT INTO dup_pairs(a,b,kind,why,created_at) VALUES (?,?,'offer_ambiguous',?,1)",
                        (b, c, '["Совпал кадр интерьера"]')).lastrowid
 
     def model(system, payload, max_tokens):
-        assert json.loads(payload)["признаки из каталога"] == ["Совпал кадр интерьера"]
-        return {"object": "same", "agent": "different", "confidence": .75, "change": "price_only"}
+        comparison = json.loads(payload)
+        assert comparison["признаки из каталога"] == ["Совпал кадр интерьера"]
+        assert comparison["порог авторазбора"] == .70
+        return {"object": "same", "agent": "different", "confidence": .70, "change": "price_only"}
 
     monkeypatch.setattr(llm, "ask_json", model)
     assert dupreview.auto_review(conn, learned=True, offer_queue=False) == {}
@@ -160,6 +162,38 @@ def test_deepseek_at_75_percent_adds_ambiguous_offer_with_partial_address_to_gro
     assert set(offers.groups(conn)) == {a, b, c}
     assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (pid,)).fetchone()[0] == "market"
     assert not conn.execute("SELECT 1 FROM dup_pairs WHERE a=? AND b=?", (a, c)).fetchone()
+
+
+def test_saved_offer_hints_use_offer_threshold_and_check_the_area(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    pairs = {}
+    for kind, house, score, areas in (
+        ("offer_review", "59", .74, (39, 40)),
+        ("offer_ambiguous", "61", .6999, (39, 40)),
+        ("agent", "63", .74, (39, 40)),
+        ("offer_review", "65", .95, (52.3, 52.6)),
+    ):
+        a, b = (listing(conn, f"79000000{house}{i}", house=house, media=()) for i in range(2))
+        conn.executemany("UPDATE listings SET area=? WHERE id=?", zip(areas, (a, b)))
+        pid = conn.execute("INSERT INTO dup_pairs(a,b,kind,created_at) VALUES (?,?,?,1)", (a, b, kind)).lastrowid
+        monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {
+            "object": "same", "agent": "different", "confidence": score,
+        })
+        ai = dupreview.ask_ai(conn, pid)["ai"]
+        ai.update(applied=False, manual_reason="Уверенность DeepSeek ниже 75%.")
+        conn.execute("UPDATE dup_pairs SET learning_slot=2,ai=? WHERE id=?", (json.dumps(ai), pid))
+        pairs[house] = pid, (a, b)
+
+    def unexpected_request(*args, **kwargs):
+        raise AssertionError("Ожидается применение сохранённой подсказки.")
+
+    monkeypatch.setattr(llm, "ask_json", unexpected_request)
+    assert [item["id"] for item in dupreview.pairs(conn, "offers")["pairs"]] == [pairs["61"][0]]
+    assert [item["id"] for item in dupreview.pairs(conn, "manual")["pairs"]] == [pairs["63"][0]]
+    assert dupreview.auto_review(conn, learned=True, cached_only=True, offer_queue=True)["applied"] == 2
+    state = dict(conn.execute("SELECT id,status FROM dup_pairs"))
+    assert [state[pid] for pid, _ in pairs.values()] == ["market", "open", "open", "diff"]
+    assert set(offers.groups(conn)) == set(pairs["59"][1])
 
 
 def test_offer_disputes_have_separate_manual_queue(conn):
@@ -206,6 +240,7 @@ def test_strely_first_with_own_media_and_one_market_basis(conn, monkeypatch):
     conn.execute("""UPDATE listings SET source='feed',ext_id='appletv:article:1',price_m2=80000,area=67.5,
                     repair='no',last_seen=? WHERE id=?""", (now + 100, other))
     decide(conn, site, other, "market")
+    conn.execute("UPDATE dup_pairs SET user_id=7 WHERE a=? AND b=?", (site, other))
     for i in range(20):
         lid = listing(conn, f"7900000001{i:02}", house=str(i + 100), price=5_400_000, media=())
         conn.execute("UPDATE listings SET price_m2=100000,repair='no' WHERE id=?", (lid,))

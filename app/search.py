@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import config, geo, phonegroups
 from .branding import partner_text
@@ -74,6 +74,48 @@ class Query:
     budget_near: int | None = None      # сортировка «ближе к бюджету»
     page: int = 1
     size: int = 30
+    number_ids: tuple[int, ...] | None = None
+
+
+_NUMBER_QUERY = re.compile(r"\s*(?:(объект(?:а)?|объявлени[ея]|id)\s*)?(№|#)?\s*([0-9]{1,19})\s*", re.IGNORECASE)
+
+
+def _by_number(conn, qr: Query) -> Query:
+    from . import offers, properties
+
+    match = _NUMBER_QUERY.fullmatch(qr.q)
+    if not match:
+        return qr
+    prefix, sign, digits = match.groups()
+    number = int(digits)
+    explicit = bool(prefix or sign)
+    members = None
+    if 0 < number <= 2**63 - 1:
+        is_listing = (prefix or "").lower().startswith("объявлени") or (not prefix and sign == "#")
+        if not is_listing:
+            members = properties.listing_ids(conn, number)
+        if is_listing or (members is None and not explicit):
+            row = conn.execute("SELECT id FROM listings WHERE id=?", (number,)).fetchone()
+            if row is not None:
+                members = (number,)
+    if members is None and not explicit:
+        return qr
+    current_ids = ()
+    if members:
+        rows = conn.execute("""SELECT id,hidden_reason,merged_into FROM listings
+            WHERE id IN (SELECT value FROM json_each(?))""", (json.dumps(members),))
+        current_ids = tuple({offers.merged_listing(conn, row)["id"] for row in rows})
+    return Query(number_ids=current_ids, hide_user=qr.hide_user, exclude_client=qr.exclude_client,
+                 page=qr.page, size=qr.size)
+
+
+def _number_group(qr: Query, groups) -> Query:
+    if not qr.number_ids:
+        return qr
+    ids = set(qr.number_ids)
+    for lid in qr.number_ids:
+        ids.update(row["id"] for row in groups.get(lid, ()))
+    return replace(qr, number_ids=tuple(ids))
 
 
 # ─── разбор параметров адреса ──────────────────────────────────────────────
@@ -387,9 +429,18 @@ HOT_FLOOR = -45    # ещё дешевле — скорее ошибка в це
 
 def _where(qr: Query, now: int) -> tuple[str, list]:
     # Без адреса/ЖК/района/посёлка объект не найти ни фильтром, ни на карте — не показываем
-    w = ["l.is_active = 1", "l.deal = ?",
+    w = ["l.is_active = 1",
          "(l.district IS NOT NULL OR l.complex IS NOT NULL OR l.street IS NOT NULL OR l.settlement IS NOT NULL)"]
-    p: list = [qr.deal]
+    p: list = []
+    if qr.hide_user:
+        w.append("NOT EXISTS (SELECT 1 FROM hidden_listings h WHERE h.user_id = ? AND h.listing_id = l.id)")
+        p.append(qr.hide_user)
+    if qr.number_ids is not None:
+        w.append("l.id IN (SELECT value FROM json_each(?))")
+        p.append(json.dumps(qr.number_ids))
+        return " AND ".join(w), p
+    w.append("l.deal = ?")
+    p.append(qr.deal)
     fts = None
     toks: list[str] = []
     if qr.q:   # «2к фмр до 7 млн» — фраза как фильтры; что поставлено фильтрами явно — главнее
@@ -406,7 +457,7 @@ def _where(qr: Query, now: int) -> tuple[str, list]:
         upd |= {k: True for k in ("not_first", "not_last") if ph[k]}
         if ph["deal"]:
             upd["deal"] = ph["deal"]
-            p = [ph["deal"]]
+            p[-1] = ph["deal"]
         if upd:
             qr = Query(**{**qr.__dict__, **upd})
     if qr.types:
@@ -503,8 +554,6 @@ def _where(qr: Query, now: int) -> tuple[str, list]:
         w.append("(" + " OR ".join(cond) + ")")
     if fts and not toks:
         w.append("l.id IN (SELECT rowid FROM listings_fts WHERE listings_fts MATCH ?)"); p.append(fts)
-    if qr.hide_user:
-        w.append("NOT EXISTS (SELECT 1 FROM hidden_listings h WHERE h.user_id = ? AND h.listing_id = l.id)"); p.append(qr.hide_user)
     return " AND ".join(w), p
 
 
@@ -598,15 +647,19 @@ def row_to_item(r: sqlite3.Row, with_contacts: bool) -> dict:
 
 
 def search(conn: sqlite3.Connection, qr: Query, now: int, with_contacts: bool, *, group_offers: bool = False) -> dict:
-    where, params = _where(qr, now)
+    qr = _by_number(conn, qr)
     size = max(1, min(qr.size, 100))
     page = max(1, qr.page)
     # Объекты СТРЕЛ сортируются вместе со всеми, без вывода вперёд (решение 07.10)
     order = SORTS.get(qr.sort, SORTS["new"])
     if qr.sort == "budget" and qr.budget_near:   # ближе к бюджету клиента
         order = f"l.price IS NULL, ABS(l.price - {int(qr.budget_near)}) ASC, l.id DESC"
-    if group_offers:
-        return _grouped_search(conn, qr, where, params, order, size, page, now, with_contacts)
+    if group_offers or qr.number_ids is not None:
+        result = _grouped_search(conn, qr, order, size, page, now, with_contacts)
+        if qr.number_ids is not None:
+            result["number_search"] = True
+        return result
+    where, params = _where(qr, now)
     if qr.hl:   # новое в сохранённом поиске — наверх
         order = f"(l.catalog_migrated = 0 AND l.first_seen > {int(qr.hl)}) DESC, " + order
     total = conn.execute(f"SELECT COUNT(*) FROM listings l WHERE {where}", params).fetchone()[0]
@@ -717,11 +770,15 @@ def _catalog_selection(conn, qr, candidates, groups, now, archived=None):
     return _catalog_entries(candidates, groups, archived or {}, hidden, matching), matching
 
 
-def _grouped_search(conn, qr, where, params, order, size, page, now, with_contacts):
+def _grouped_search(conn, qr, order, size, page, now, with_contacts):
     from . import hooks, offers, properties
 
+    groups = offers.groups(conn) if qr.number_ids else {}
+    qr = _number_group(qr, groups)
+    where, params = _where(qr, now)
     candidates = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {where} ORDER BY {order}", params).fetchall()
-    groups = offers.groups(conn) if candidates else {}
+    if candidates and qr.number_ids is None:
+        groups = offers.groups(conn)
     archived = offers.archived_publications(conn) if candidates else {}
     unique, matching = _catalog_selection(conn, qr, candidates, groups, now, archived)
     if order == NEWEST_FIRST:
@@ -755,12 +812,16 @@ def map_points(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
     """Одна метка на квартиру, с ценой среди подходящих предложений."""
     from . import offers
 
+    qr = _by_number(conn, qr)
+    index = offers.groups(conn) if qr.number_ids else {}
+    qr = _number_group(qr, index)
     where, params = _where(qr, now)
     rows = conn.execute(f"""SELECT l.id,l.first_seen,l.catalog_migrated,l.lat,l.lon,l.price,l.complex,
         l.geo_status,{GEO_LEVEL} AS level,l.price_doubt IS 1 AS doubt FROM listings l WHERE {where} ORDER BY l.id""",
         params).fetchall()
     by_id = {r["id"]: r for r in rows}
-    index = offers.groups(conn) if rows else {}
+    if rows and qr.number_ids is None:
+        index = offers.groups(conn)
     entries, matching = _catalog_selection(conn, qr, rows, index, now)
     points, pending, approx = [], 0, 0
     complexes = {}
@@ -795,7 +856,9 @@ def facets(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
     from collections import Counter, defaultdict
     from . import offers
 
+    qr = _by_number(conn, qr)
     index = offers.groups(conn)
+    qr = _number_group(qr, index)
     base = Query(**{**qr.__dict__, "districts": [], "complexes": []})
     where, params = _where(base, now)
     rows = conn.execute(f"""SELECT l.id,l.first_seen,l.catalog_migrated,l.district,l.extra_districts,l.complex
@@ -817,10 +880,12 @@ def facets(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
                 complexes[key].add(lid)
                 complex_offers[key] += 1
                 labels[key][r["complex"]] += 1
-    hot_q = Query(**{**qr.__dict__, "hot": True})
-    hot_where, hot_params = _where(hot_q, now)
-    hot_rows = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {hot_where}", hot_params).fetchall()
-    hot, hot_matching = _catalog_selection(conn, hot_q, hot_rows, index, now)
+    hot, hot_matching = [], set()
+    if qr.number_ids is None:
+        hot_q = Query(**{**qr.__dict__, "hot": True})
+        hot_where, hot_params = _where(hot_q, now)
+        hot_rows = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {hot_where}", hot_params).fetchall()
+        hot, hot_matching = _catalog_selection(conn, hot_q, hot_rows, index, now)
     return {"districts": [{"name": key, "n": len(ids), "offer_n": district_offers[key]}
                           for key, ids in sorted(districts.items(), key=lambda x: (-len(x[1]), x[0]))],
             "complexes": [{"name": labels[key].most_common(1)[0][0], "n": len(ids), "offer_n": complex_offers[key]}

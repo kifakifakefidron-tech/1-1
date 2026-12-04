@@ -184,7 +184,7 @@
               ${R.map((r) => `<div class="dp-tr ${r.cls}"><span>${esc(r.label)}</span><b>${esc(r.va ?? "не указано")}</b><b>${esc(r.vb ?? "не указано")}</b></div>`).join("")}
             </div>
             <p class="note dp-legend"><i class="eq"></i> совпало <i class="ne"></i> различается <i class="miss"></i> указано не у обоих
-              ${p.area_in_tolerance ? `<i class="near"></i> разница площади в пределах 2 м²` : ""}</p>
+              ${p.area_in_tolerance ? `<i class="near"></i> разница площади в пределах ${n0(data.area_tolerance)} м²` : ""}</p>
             <div class="chips dp-why">${(p.why || []).map((w) => `<span class="chip">${esc(w)}</span>`).join("")}
               ${p.shared_photos ? `<span class="chip">Совпали фото: ${n0(p.shared_photos)}</span>` : ""}</div>
           </section>
@@ -390,7 +390,7 @@
     const active = data.ai_enabled;
     const state = active ? "Авторазбор включён" : "DeepSeek не подключён";
     const rule = active
-      ? `Авторазбор проверяет всю очередь спорных пар и применяет решения при уверенности от ${percent(training.confidence)}.`
+      ? `DeepSeek разбирает предложения агентов от ${percent(training.offer_confidence)}. Порог для обычных повторов — ${percent(training.confidence)}.`
       : "Ручные решения сохраняются как примеры для DeepSeek.";
     return `<header class="dp-training-head">
       <h2 id="dpTrainingTitle">Обучение DeepSeek</h2>

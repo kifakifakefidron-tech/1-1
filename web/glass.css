@@ -1240,6 +1240,12 @@ summary { transition: color .2s var(--m-out); }
 /* описание — всегда целиком */
 .dv-sec { margin: 18px 0 0; padding-top: 16px; border-top: 1px solid rgba(243, 232, 188, .1); }
 .dv-sec-h { margin: 0 0 8px; font: 600 12px var(--body); letter-spacing: .12em; text-transform: uppercase; color: var(--gold); }
+.dv-desc-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 8px; }
+.dv-desc-head .dv-sec-h { margin: 0; }
+.dv-number { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 10px; border-radius: 16px;
+  border: 1px solid rgba(243, 232, 188, .26); color: var(--gold); background: transparent; font: 600 13px var(--body); cursor: pointer; }
+.dv-number svg { width: 14px; height: 14px; }
+.dv-number:hover, .dv-number.done { background: rgba(243, 232, 188, .12); }
 .dv-videos video, .dv-videos iframe { display: block; width: 100%; border: 0; border-radius: 14px; background: #000; }
 .dv-videos video { max-height: 460px; }
 .dv-videos iframe { aspect-ratio: 16 / 9; height: auto; }

@@ -121,7 +121,8 @@ def _save(conn, row, other, evidence, ambiguous, *, historical=False):
     existing = conn.execute(f"SELECT *, {offers.TRUSTED_AI_SQL} AS trusted FROM dup_pairs WHERE a=? AND b=?",
                             (a, b)).fetchone()
     if existing and (existing["user_id"] or existing["trusted"] or existing["status"] in ("same", "repeat", "split", "linked")
-                     or existing["status"] == "open" and dupreview._model_hold(dupreview._read_ai(existing["ai"])) is None
+                     or existing["status"] == "open"
+                     and dupreview._model_hold(dupreview._read_ai(existing["ai"]), offers.review_confidence(existing["kind"])) is None
                      or existing["kind"] == offers.VERIFIED_KIND and existing["status"] == "market"):
         return None
     cards = [dupreview._card(conn, lid) for lid in (a, b)]

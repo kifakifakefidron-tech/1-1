@@ -657,7 +657,7 @@ def test_fact_comparison_exposes_source_discrepancies_without_changing_card_data
         table = payload["сверка"]
         assert table["поля карточек"]["этаж"] == [18, 18, "совпало"]
         assert table["поля карточек"]["комнаты"] == [0, 0, "совпало"]
-        assert table["распознано в исходниках"]["площадь, м²"] == [20.1, 22, "разница 1.9 м², в пределах допуска"]
+        assert table["распознано в исходниках"]["площадь, м²"] == [20.1, 22, "разница 1.9 м², выше допуска"]
         assert table["распознано в исходниках"]["номер квартиры"] == [None, 27, "только B"]
         assert table["расхождения [в карточке, в исходнике]"] == {
             "A": {"дом и корпус": ["55", "55к2"], "площадь, м²": [21.5, 20.1], "цена, ₽": [4100000, 4000000]},
@@ -1639,15 +1639,15 @@ def test_repeat_suggestion_keeps_newest_version_even_if_the_old_message_was_forw
     monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
     old = _price_version(conn, 10, 6900000, last_seen=90)
     fresh = _price_version(conn, 20, 6800000)
-    conn.execute("UPDATE listings SET area=52 WHERE id=?", (fresh,))
+    conn.execute("UPDATE listings SET area=53 WHERE id=?", (fresh,))
     pid = pair(conn, old, fresh)
     conn.execute("UPDATE dup_pairs SET user_id=7 WHERE id=?", (pid,))
     calls = []
 
     def model(system, content, max_tokens):
         calls.append(content)
-        assert "до 2 м² включительно" in system
-        assert json.loads(content)["разница площади в м²"] == 2
+        assert "до 1 м² включительно" in system
+        assert json.loads(content)["разница площади в м²"] == 1
         return {"verdict": "repeat", "confidence": 0.74, "why": "Совпали дом, этаж и детали квартиры."}
 
     monkeypatch.setattr(llm, "ask_json", model)
@@ -1661,22 +1661,15 @@ def test_repeat_suggestion_keeps_newest_version_even_if_the_old_message_was_forw
     assert dupreview.ask_ai(conn, pid)["ai"] == ai and len(calls) == 1
 
 
-def test_manual_duplicate_review_accepts_area_difference_of_at_most_two_square_metres(conn):
+def test_duplicate_review_checks_area_rounding_and_distinct_precise_values(conn):
     a, b = listing(conn), listing(conn)
-    conn.execute("UPDATE listings SET area=36.1 WHERE id=?", (a,))
-    conn.execute("UPDATE listings SET area=38.1 WHERE id=?", (b,))
-
-    def rows():
-        return conn.execute("SELECT * FROM listings WHERE id IN (?,?) ORDER BY id", (a, b)).fetchall()
-
-    left, right = rows()
-    assert dupreview.classify(left, right)
-    assert "Близкая площадь" in offers.similar_signals(left, right, offers.place_keys(left), offers.place_keys(right))
-    conn.execute("UPDATE listings SET area=104 WHERE id=?", (a,))
-    conn.execute("UPDATE listings SET area=106.1 WHERE id=?", (b,))
-    left, right = rows()
-    assert dupreview.classify(left, right) is None
-    assert not offers.similar_signals(left, right, offers.place_keys(left), offers.place_keys(right))
+    for area_a, area_b, matches in ((39, 40, True), (52, 52, True), (52.3, 52.3, True),
+                                     (52.3, 52.6, False), (39, 40.1, False)):
+        conn.executemany("UPDATE listings SET area=? WHERE id=?", ((area_a, a), (area_b, b)))
+        left, right = conn.execute("SELECT * FROM listings WHERE id IN (?,?) ORDER BY id", (a, b)).fetchall()
+        assert bool(dupreview.classify(left, right)) is matches
+        signals = offers.similar_signals(left, right, offers.place_keys(left), offers.place_keys(right))
+        assert ("Близкая площадь" in signals) is matches
 
 
 def test_repeat_merge_preserves_reactions_and_combines_saved_duplicates(conn, monkeypatch):

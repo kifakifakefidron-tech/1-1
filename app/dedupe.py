@@ -180,7 +180,7 @@ def same_object(o: ParsedObject, row: sqlite3.Row) -> tuple[bool, str]:
 
     rooms = None if o.rooms is None or row["rooms"] is None else o.rooms == row["rooms"]
     floor = None if o.floor is None or row["floor"] is None else o.floor == row["floor"]
-    area = _close(o.area, row["area"], 0, 2)
+    area = offers.review_area_close(o.area, row["area"])
     land = _close(o.land, row["land"], 0.04, 0.3)
     street_a, street_b = offers.street_key(o.street), offers.street_key(row["street"])
     house_a, house_b = offers.house_key(o.house), offers.house_key(row["house"])
@@ -252,7 +252,7 @@ def find_match(conn: sqlite3.Connection, o: ParsedObject, frag_hash: str, now: i
     cond = ""
     if o.area:
         cond += " AND (area IS NULL OR area BETWEEN ? AND ?)"
-        params += [o.area * 0.95 - 1.5, o.area * 1.05 + 1.5]
+        params += [o.area - offers.REVIEW_AREA_TOLERANCE_M2, o.area + offers.REVIEW_AREA_TOLERANCE_M2]
     if o.land:
         cond += " AND (land IS NULL OR land BETWEEN ? AND ?)"
         params += [o.land * 0.95 - 0.3, o.land * 1.05 + 0.3]

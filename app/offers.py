@@ -21,7 +21,7 @@ VERIFIED_KIND = "offer_identity"
 AMBIGUOUS_KIND = "offer_ambiguous"
 REVIEW_KINDS = ("offer_review", "offer_peer", VERIFIED_KIND, AMBIGUOUS_KIND)
 MERGED_REPEAT = "dup_repeat"
-REVIEW_AREA_TOLERANCE_M2 = 2
+REVIEW_AREA_TOLERANCE_M2 = 1
 REVIEW_PRICE_GAP = 400_000
 MATCH_FIELDS = ("id, type, deal, rooms, room_kind, area, land, floor, floors, complex, street, house, "
                 "settlement, price, price_doubt, phones, phone_roles, title, last_seen")
@@ -185,14 +185,23 @@ def review_area_delta(a, b) -> float | None:
     return round(abs(a - b), 6) if a is not None and b is not None else None
 
 
+def precise_area_difference(a, b) -> bool:
+    """Разные дробные значения нельзя считать округлённой записью одной площади."""
+    return bool(review_area_delta(a, b) and a % 1 and b % 1)
+
+
 def review_area_close(a, b) -> bool | None:
     delta = review_area_delta(a, b)
-    return delta <= REVIEW_AREA_TOLERANCE_M2 if delta is not None else None
+    return (delta <= REVIEW_AREA_TOLERANCE_M2 and not precise_area_difference(a, b)) if delta is not None else None
 
 
-def _conflicts(a, b, place_a, place_b, *, for_review: bool = False, houses=None):
-    close_area = (review_area_close(a["area"], b["area"]) if for_review
-                  else dedupe._close(a["area"], b["area"], 0.03, 2))
+def review_confidence(kind) -> float:
+    from . import dup_learning
+
+    return dup_learning.OFFER_CONFIDENCE if kind in REVIEW_KINDS else dup_learning.CONFIDENCE
+
+
+def _conflicts(a, b, place_a, place_b, *, houses=None):
     house_a, house_b = houses if houses is not None else (house_key(a["house"]), house_key(b["house"]))
     return (any(_different(x, y) for x, y in zip(place_a, place_b))
              or _different(house_a, house_b)
@@ -200,7 +209,7 @@ def _conflicts(a, b, place_a, place_b, *, for_review: bool = False, houses=None)
             or _different(a["room_kind"], b["room_kind"])
             or any(a[k] is not None and b[k] is not None and a[k] != b[k]
                    for k in ("rooms", "floor", "floors"))
-            or close_area is False
+            or review_area_close(a["area"], b["area"]) is False
             or dedupe._close(a["land"], b["land"], 0.04, 0.3) is False)
 
 
@@ -219,7 +228,7 @@ def identity_conflict(a, b, *, allow_partial=False) -> bool:
         house_a = house_b = house_a or house_b
     return conflict_a or conflict_b or _unit_details_conflict(a, b) or _conflicts(
         a, b, (geo.complex_key(a["complex"]), street_a), (geo.complex_key(b["complex"]), street_b),
-        for_review=True, houses=(house_a, house_b))
+        houses=(house_a, house_b))
 
 
 def group_conflict(a, b) -> bool:
@@ -230,12 +239,13 @@ def group_conflict(a, b) -> bool:
             or conflict_a or conflict_b or _different(street_a, street_b)
             or (street_a and street_b and different_buildings(house_a, house_b, allow_partial=True))
             or _unit_details_conflict(a, b) or _different(words(a["settlement"]), words(b["settlement"]))
+            or review_area_close(a["area"], b["area"]) is False
             or any(a[field] is not None and b[field] is not None and a[field] != b[field] for field in ("floor", "rooms")))
 
 
 def similar_signals(a, b, place_a, place_b):
     """Совпадения для подсказки и ручной проверки. Цена без характеристик не считается."""
-    if not any(x and x == y for x, y in zip(place_a, place_b)) or _conflicts(a, b, place_a, place_b, for_review=True):
+    if not any(x and x == y for x, y in zip(place_a, place_b)) or _conflicts(a, b, place_a, place_b):
         return []
     labels = []
     area = review_area_close(a["area"], b["area"]) is True
@@ -445,7 +455,6 @@ def first_publication(rows, archived: dict) -> tuple[int, int, int]:
 
 def _build_groups(conn: sqlite3.Connection):
     """Собирает группы по решениям и совпадениям в каталоге."""
-    from .dup_learning import CONFIDENCE
 
     stored = conn.execute(f"""
         SELECT a, b, status, user_id, CASE WHEN user_id IS NULL OR user_id=0 THEN
@@ -465,7 +474,7 @@ def _build_groups(conn: sqlite3.Connection):
                      if status in LINK_STATUSES and applied and trusted}
     verified_links = manual_links | {
         (a, b) for a, b, status, _, applied, kind, confidence, _ in stored
-        if status in LINK_STATUSES and (kind == VERIFIED_KIND or (applied and CONFIDENCE <= (confidence or 0) <= 1))
+        if status in LINK_STATUSES and (kind == VERIFIED_KIND or (applied and review_confidence(kind) <= (confidence or 0) <= 1))
     }
     aliases = dict(conn.execute("SELECT id, merged_into FROM listings WHERE hidden_reason=? AND merged_into IS NOT NULL",
                                 (MERGED_REPEAT,)))
@@ -492,9 +501,13 @@ def _build_groups(conn: sqlite3.Connection):
             OR l.id IN (SELECT a FROM dup_pairs WHERE status IN {LINK_TYPES}
                         UNION SELECT b FROM dup_pairs WHERE status IN {LINK_TYPES}))""")}
     for a, b, status, user_id, ai_applied, kind, _, _ in stored:
-        if (status in ("market", "linked") and not user_id and (ai_applied or kind == VERIFIED_KIND)
-                and (a, b) not in trusted_links
-                and a in rows and b in rows and identity_conflict(rows[a], rows[b], allow_partial=(a, b) in verified_links)):
+        if status not in LINK_STATUSES or user_id or a not in rows or b not in rows:
+            continue
+        area_conflicts = review_area_close(rows[a]["area"], rows[b]["area"]) is False
+        incompatible = (status in ("market", "linked") and (ai_applied or kind == VERIFIED_KIND)
+                        and (a, b) not in trusted_links
+                        and identity_conflict(rows[a], rows[b], allow_partial=(a, b) in verified_links))
+        if area_conflicts or incompatible:
             decisions[a, b] = "diff"
             verified_links.discard((a, b))
     repeats = _repeat_ids(decisions)

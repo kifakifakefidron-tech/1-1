@@ -274,6 +274,30 @@ def test_one_property_counts_correctly_across_search_facets_and_map(conn):
     assert search.map_points(conn, search.Query(price_max=6900000), NOW)["offer_total"] == 1
 
 
+def test_search_by_property_number_follows_merge_and_keeps_visibility(conn):
+    a = _listing(conn, "+79181234561")
+    b = _listing(conn, "+79181234562", price=7000000)
+    other = _listing(conn, "+79181234563", floor=9)
+    conn.execute("INSERT INTO listings_fts(rowid,search_text) VALUES (?,'домбайская 59')", (other,))
+    conn.execute("UPDATE listings SET deal='rent' WHERE id IN (?,?)", (a, b))
+    unassigned = search.search(conn, search.Query(q=f"Объявление №{b}"), NOW, False)
+    assert [item["id"] for item in unassigned["items"]] == [b]
+    properties.refresh(conn, force=True)
+    original = properties.ids_for(conn, [a, b, other])
+    _decision(conn, a, b, status="market", user=1)
+    properties.refresh(conn, force=True)
+    for token in (f"Объект №{original[b]}", str(original[a]), f"#{b}"):
+        query = search.Query(q=token, deal="sale", price_max=1)
+        results = search.search(conn, query, NOW, False)
+        assert (results["total"], results["offer_total"]) == (1, 2)
+        assert results["items"][0]["property_id"] == original[a]
+        assert search.map_points(conn, query, NOW)["total"] == 1
+    conn.execute("UPDATE listings SET is_active=0 WHERE id IN (?,?)", (a, b))
+    assert search.search(conn, search.Query(q=str(original[b])), NOW, False)["total"] == 0
+    assert search.search(conn, search.Query(q="Домбайская 59"), NOW, False)["total"] == 1
+    assert search.search(conn, search.Query(q="59"), NOW, False)["total"] == 1
+
+
 def test_history_applies_only_confident_positive_verdicts(conn, monkeypatch):
     a,b,c,d = (_listing(conn, f"+7918123456{i}") for i in range(4))
     yes = _decision(conn,a,b,status="history_pending")

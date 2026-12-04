@@ -1308,6 +1308,7 @@
   }
 
   function detailHTML(o) {
+    const objectNumber = o.property_id ? `Объект №${o.property_id}` : `Объявление №${o.id}`;
     const rooms = o.rooms == null ? null : o.rooms === 0 ? "студия" : o.rooms >= 5 ? "5+" : String(o.rooms);
     const floor = o.floor ? (o.floors ? `${o.floor} из ${o.floors}` : String(o.floor)) : (o.floors ? `этажей: ${o.floors}` : null);
     const facts = [
@@ -1461,7 +1462,11 @@
             в сортировках по цене и фильтрах этот объект не участвует.</span></p>` : ""}
         </div>
         ${tiles ? `<div class="dv-tiles">${tiles}</div>` : ""}
-        <section class="dv-sec"><p class="dv-sec-h">Описание</p>
+        <section class="dv-sec"><div class="dv-desc-head">
+          <p class="dv-sec-h">Описание</p>
+          <button type="button" class="dv-number" data-copy-object-number="${esc(objectNumber)}"
+            title="Скопировать номер для поиска">${esc(objectNumber)}${ic("copy")}</button>
+        </div>
           ${o.description ? `<div class="dv-desc"><p>${esc(o.description)}</p></div>`
             : `<p class="dv-desc-none">Описание — у агента: в объявлении только параметры и цена.</p>`}</section>
         ${o.video_url || o.kinescope_url ? `<section class="dv-sec dv-videos" data-no-swipe>
@@ -2237,16 +2242,16 @@
   // Всплывающая подсказка внизу
   let toastTimer = 0;
   // Уведомление всегда поверх всего, в том числе поверх открытого окна объекта
-  document.addEventListener("click", async (e) => {   // 10.11: «Скопировать номер» в карточке контакта
-    const b = e.target.closest("[data-copy-phone]");
+  document.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-copy-phone], [data-copy-object-number]");
     if (!b) return;
     e.preventDefault();
-    const t = b.dataset.copyPhone;
+    const t = b.dataset.copyObjectNumber ?? b.dataset.copyPhone;
     let ok = false;
     try { ok = window.copyText ? await window.copyText(t) : (await navigator.clipboard.writeText(t), true); } catch { ok = false; }
     b.classList.toggle("done", ok);
     setTimeout(() => b.classList.remove("done"), 1400);
-    toast(ok ? `Номер скопирован: ${t}` : "Не получилось скопировать — нажмите на номер");
+    toast(ok ? `Номер скопирован · ${t}` : "Не получилось скопировать номер");
   });
 
   function toast(text, ms = 2400) {

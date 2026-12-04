@@ -15,6 +15,19 @@ def ids_for(conn, listing_ids):
         WHERE listing_id IN (SELECT value FROM json_each(?))""", (json.dumps(list(listing_ids)),)))
 
 
+def listing_ids(conn, property_id):
+    """Возвращает объявления объекта, в том числе по номеру до объединения."""
+    current = conn.execute("""WITH RECURSIVE chain(id, merged_into) AS (
+        SELECT id,merged_into FROM properties WHERE id=?
+        UNION
+        SELECT p.id,p.merged_into FROM properties p JOIN chain c ON p.id=c.merged_into
+    ) SELECT id FROM chain WHERE merged_into IS NULL""", (property_id,)).fetchone()
+    if current is None:
+        return None
+    return tuple(row[0] for row in conn.execute(
+        "SELECT listing_id FROM property_members WHERE property_id=?", (current[0],)))
+
+
 def refresh(conn, *, now=None, force=False):
     """Сохраняет идентификатор при добавлении агента или смене актуальной версии."""
     now = int(time.time()) if now is None else now
