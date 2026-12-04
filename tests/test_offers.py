@@ -1,7 +1,10 @@
+import io
 import json
 import time
 
-from app import config, dedupe, dupfix, dup_learning, dupreview, hooks, ingest, llm, offer_scan, offers, search
+import pytest
+
+from app import config, dedupe, dupfix, dup_learning, dupreview, hooks, ingest, llm, offer_photos, offer_scan, offers, search
 
 
 def listing(conn, phone, *, price=6800000, floor=16, house="59", media=("a", "b"), deal="sale"):
@@ -18,6 +21,97 @@ def listing(conn, phone, *, price=6800000, floor=16, house="59", media=("a", "b"
 
 def decide(conn, a, b, status):
     conn.execute("INSERT INTO dup_pairs(a,b,kind,status,created_at) VALUES (?,?,'test',?,0)", (a, b, status))
+
+
+def _review_gallery(photos_dir, lid, seed):
+    import numpy as np
+    from PIL import Image
+
+    rng = np.random.default_rng(seed)
+    collage = Image.new("RGB", (262, 128), "white")
+    for left in (0, 134):
+        pixels = rng.integers(35, 225, (12, 12, 3), dtype=np.uint8)
+        collage.paste(Image.fromarray(pixels).resize((128, 128), Image.Resampling.BICUBIC), (left, 0))
+    folder = photos_dir / str(lid)
+    folder.mkdir(exist_ok=True)
+    name = f"{seed:016x}.jpg"
+    collage.save(folder / name, quality=88)
+    return f"/photos/{lid}/{name}"
+
+
+@pytest.mark.parametrize("right_frame,right_floor,expected", [
+    ("B2", 16, "market"), ("B99", 16, "history_skipped"), ("B2", 17, "history_skipped"),
+])
+def test_different_collages_reach_vision_and_require_image_evidence(conn, monkeypatch, tmp_path,
+                                                                    right_frame, right_floor, expected):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(config, "DEEPSEEK_MODEL", "deepseek-flash")
+    monkeypatch.setattr(config, "DEEPSEEK_URL", "https://api.deepseek.com/chat/completions")
+    monkeypatch.setattr(config, "PHOTOS_DIR", str(tmp_path))
+    a = listing(conn, "79000000001", media=())
+    b = listing(conn, "79000000002", media=())
+    left = _review_gallery(tmp_path, a, 41)
+    right = _review_gallery(tmp_path, b, 75)
+    conn.executemany("UPDATE listings SET photos=?,fragment=? WHERE id=?", (
+        (json.dumps([left]), "Квартира 54 м². Этаж 16/24.", a),
+        (json.dumps([right]), f"Квартира 54 м². Этаж {right_floor}/24.", b),
+    ))
+    assert offer_photos.shared_frames(offer_photos.frames([left]), offer_photos.frames([right])) == 0
+    assert offer_scan.run(conn)["history_queued"] == 1
+    assert conn.execute("SELECT kind,status FROM dup_pairs").fetchone()[:] == (offers.VISUAL_KIND, "history_pending")
+
+    def answer(request, timeout):
+        body = json.loads(request.data)
+        parts = body["messages"][1]["content"]
+        assert body["model"] == "deepseek-flash"
+        assert json.loads(parts[0]["text"])["совпавших фото"] == 0
+        assert any(part["type"] == "text" and part["text"].startswith("A2 · фото 1 · кадр коллажа") for part in parts)
+        assert any(part["type"] == "text" and part["text"].startswith("B2 · фото 1 · кадр коллажа") for part in parts)
+        images = [part["image_url"]["url"] for part in parts if part["type"] == "image_url"]
+        assert 4 <= len(images) <= 8 and all(url.startswith("data:image/jpeg;base64,") for url in images)
+        model = {"object": "same", "agent": "different", "confidence": .81, "photo_matches": [
+            {"a": "A2", "b": right_frame, "details": ["Окно справа от углового выступа", "Шов над дверью из трёх плиток"]},
+        ]}
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(model)}}]}).encode())
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", answer)
+    outcome = dupreview.review_history(conn)
+    assert outcome["checked"] == 1
+    status, raw = conn.execute("SELECT status,ai FROM dup_pairs").fetchone()
+    assert status == expected
+    ai = json.loads(raw)
+    assert ai["vision"]["status"] == "compared"
+    assert bool(ai["vision"]["matches"]) == (right_frame == "B2")
+    assert set(offers.groups(conn)) == ({a, b} if status == "market" else set())
+    assert dupreview.pairs(conn, "offers")["counts"]["offers"] == 0
+
+
+def test_open_text_only_review_is_rechecked_when_both_galleries_are_available(conn, monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "PHOTOS_DIR", str(tmp_path))
+    a, b = (listing(conn, f"7900000000{i}", media=()) for i in (1, 2))
+    pid = conn.execute("INSERT INTO dup_pairs(a,b,kind,created_at,learning_slot) VALUES (?,?,'offer_review',1,2)",
+                       (a, b)).lastrowid
+    conn.executemany("UPDATE listings SET photos=? WHERE id=?", (
+        (json.dumps([_review_gallery(tmp_path, lid, i)]), lid) for i, lid in enumerate((a, b), 1)))
+    cards = [dupreview._card(conn, lid) for lid in (a, b)]
+    cached = {"verdict": "market", "confidence": .78, "signature": dupreview._ai_signature(cards), "applied": False}
+    conn.execute("UPDATE dup_pairs SET ai=? WHERE id=?", (json.dumps(cached), pid))
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(config, "DEEPSEEK_MODEL", "deepseek-flash")
+    monkeypatch.setattr(config, "DEEPSEEK_URL", "https://api.deepseek.com/chat/completions")
+    calls = []
+
+    def model(system, content, max_tokens):
+        calls.append(content)
+        assert any(part["type"] == "image_url" for part in content)
+        return {"object": "unknown", "confidence": .60}
+
+    monkeypatch.setattr(llm, "ask_json", model)
+    assert dupreview.auto_review(conn, learned=True, cached_only=True) == {}
+    assert dupreview.auto_review(conn, learned=True, fresh_only=True)["manual"] == 1
+    assert dupreview.auto_review(conn, learned=True, fresh_only=True) == {}
+    assert len(calls) == 1
+    assert dupreview.pairs(conn, "offers")["pairs"][0]["id"] == pid
 
 
 def test_groups_paginate_and_only_show_prices_that_match(conn):

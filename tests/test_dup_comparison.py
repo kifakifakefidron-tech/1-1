@@ -636,8 +636,8 @@ def test_numbered_source_citation_cannot_drop_part_of_the_house_number():
     for left, right in [("Аверкиева, 4", second), (first, "Аверкиева, 4"), (first, "Аверкиева, 4, корпус")]:
         assert not dupreview._grounded_quotes([{"kind": "address", "left_line": 1, "right_line": 1,
                                                "left": left, "right": right}], cards, texts)
-    trimmed = dupreview._numbered_review_text("Описание\n" + "а" * 2982 + "\nАверкиева, 48")
-    assert trimmed.startswith("1| Описание\n2| ") and "Аверкиева" not in trimmed
+    numbered = dupreview._numbered_review_text("Описание\n" + "а" * 2982 + "\nАверкиева, 48")
+    assert numbered.startswith("1| Описание\n2| ") and numbered.endswith("\n3| Аверкиева, 48")
 
 
 def test_fact_comparison_exposes_source_discrepancies_without_changing_card_data(conn, monkeypatch):
@@ -1633,6 +1633,26 @@ def test_model_timeout_does_not_resolve_pair_and_can_be_retried(conn, monkeypatc
     assert tuple(conn.execute("SELECT status,ai FROM dup_pairs WHERE id=?", (pid,)).fetchone()) == ("open", None)
     monkeypatch.setattr(llm, "ask_json", lambda *a, **kw: {"verdict": "unsure", "why": "Не указан корпус"})
     assert dupreview.ask_ai(conn, pid)["ai"]["verdict"] == "unsure"
+
+
+def test_review_keeps_facts_at_the_end_of_long_text_and_sends_complete_json(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    a, b = listing(conn), listing(conn)
+    text_a = "Описание квартиры. " + "Условия обсуждаются с собственником. " * 300 + "\nКвартира № 25."
+    text_b = "Описание квартиры. " + "Подробности можно узнать при показе. " * 300 + "\nКвартира № 26."
+    conn.executemany("UPDATE listings SET fragment=? WHERE id=?", ((text_a, a), (text_b, b)))
+    pid = pair(conn, a, b)
+
+    def model(system, content, max_tokens):
+        assert isinstance(content, list) and len(content[0]["text"]) > llm.JSON_TEXT_LIMIT
+        payload = json.loads(content[0]["text"])
+        assert payload["объявления"][0]["text"].endswith("Квартира № 25.")
+        assert payload["объявления"][1]["text"].endswith("Квартира № 26.")
+        assert payload["сверка"]["распознано в исходниках"]["номер квартиры"] == [25, 26, "различается"]
+        return {"object": "different", "confidence": .91}
+
+    monkeypatch.setattr(llm, "ask_json", model)
+    assert dupreview.ask_ai(conn, pid)["ai"]["verdict"] == "diff"
 
 
 def test_repeat_suggestion_keeps_newest_version_even_if_the_old_message_was_forwarded(conn, monkeypatch):

@@ -56,12 +56,22 @@ class LLMError(RuntimeError):
     pass
 
 
+class LLMRejected(LLMError):
+    pass
+
+
+JSON_TEXT_LIMIT = 20_000
 failures = 0  # сколько раз нейросеть не ответила (worker читает и обнуляет каждый цикл)
 parsed_messages = 0
 
 
 def available() -> bool:
     return bool(config.DEEPSEEK_API_KEY)
+
+
+def vision_available() -> bool:
+    return (available() and config.DEEPSEEK_URL.startswith("https://api.deepseek.com/")
+            and config.DEEPSEEK_MODEL in ("deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"))
 
 
 def _request(body: dict) -> urllib.request.Request:
@@ -127,17 +137,25 @@ def parse_message(text: str, retries: int = 2, *, price_hints: tuple[str, ...] =
     raise LLMError(str(last))
 
 
-def ask_json(system: str, user: str, max_tokens: int = 3000) -> dict:
-    """Один запрос с ответом-JSON (для вспомогательных задач: разобрать вставленный текст и т. п.). Бросает LLMError."""
+def ask_json(system: str, user: str | list[dict], max_tokens: int = 3000) -> dict:
+    """Запрос с ответом JSON. Блоки текста и изображений передаются целиком."""
+    content = user[:JSON_TEXT_LIMIT] if isinstance(user, str) else user
     body = {"temperature": 0, "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user[:20000]}]}
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}]}
     req = _request(body)
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             data = json.loads(resp.read())
-        parsed = json.loads(data["choices"][0]["message"]["content"])
-    except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as e:
+        message = data["choices"][0]["message"]
+        if message.get("refusal"):
+            raise LLMRejected("DeepSeek отклонил содержимое запроса")
+        parsed = json.loads(message["content"])
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 413, 415, 422):
+            raise LLMRejected(str(e)) from e
+        raise LLMError(str(e)) from e
+    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, TypeError, json.JSONDecodeError) as e:
         raise LLMError(str(e)) from e
     if not isinstance(parsed, dict):
         raise LLMError("ответ не объект")

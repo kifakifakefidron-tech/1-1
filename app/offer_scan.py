@@ -17,11 +17,13 @@ _COLS = """id,is_active,type,deal,street,house,complex,settlement,rooms,room_kin
     price,price_doubt,phones,phone_roles,ext_id,owner_user_id,source,fragment,description,photos"""
 _FLATS = "is_active=1 AND type IN ('flat','new')"
 _PHOTO_NEIGHBORS = 32
+_VISUAL_NEIGHBORS = 2
 _UNIT = "Совпали полный адрес и номер квартиры"
 _FRAMES = "Совпали два отдельных кадра интерьера"
 _ONE_FRAME = "Совпал кадр интерьера"
 _TEXT = "Совпали подробное описание и характеристики по адресу"
 _COMPETING = "Фотографии совпали у предложений с разными данными квартиры"
+_VISUAL = "Совпали дом с корпусом, этаж, комнаты и площадь. Сравнить фотографии разных агентов."
 
 
 def _keys(row):
@@ -60,7 +62,7 @@ def _neighbors(row, rows, buckets):
 
 
 def _evidence(row, candidates, agents):
-    from . import offer_photos
+    from . import llm, offer_photos
 
     own_agent = agents[row["id"]]
     if own_agent[0] == "listing":
@@ -97,8 +99,9 @@ def _evidence(row, candidates, agents):
             ranked.append((other, rank))
 
     photographic = []
-    if ranked and (frames := offer_photos.frames(own_urls)):
-        for other, _ in sorted(ranked, key=lambda item: item[1], reverse=True)[:_PHOTO_NEIGHBORS]:
+    neighbors = sorted(ranked, key=lambda item: item[1], reverse=True)[:_PHOTO_NEIGHBORS]
+    if neighbors and (frames := offer_photos.frames(own_urls)):
+        for other, _ in neighbors:
             count = offer_photos.shared_frames(frames, offer_photos.frames(offers._tokens(other["photos"])))
             if count:
                 photographic.append((other, count))
@@ -111,7 +114,19 @@ def _evidence(row, candidates, agents):
         for other, count in photographic
     ]
     found = {other["id"] for other, _, _ in units + photos}
-    return units + photos + [item for item in copy[-3:] if item[0]["id"] not in found]
+    result = units + photos + [item for item in copy[-3:] if item[0]["id"] not in found]
+    if llm.vision_available() and street and house and not conflict and offer_photos.has_saved_photo(own_urls):
+        found.update(other["id"] for other, _, _ in result)
+        visual = [(other, _VISUAL, False) for other, _ in neighbors
+                  if other["id"] not in found
+                  and offers.review_address(other) == (street, house, False)
+                  and row["floor"] is not None and row["floor"] == other["floor"]
+                  and row["rooms"] is not None and row["rooms"] == other["rooms"]
+                  and offers.review_area_close(row["area"], other["area"]) is True
+                  and not offers.identity_conflict(row, other)
+                  and offer_photos.has_saved_photo(offers._tokens(other["photos"]))]
+        result.extend(visual[:_VISUAL_NEIGHBORS])
+    return result
 
 
 def _save(conn, row, other, evidence, ambiguous, *, historical=False):
@@ -120,6 +135,8 @@ def _save(conn, row, other, evidence, ambiguous, *, historical=False):
     a, b = sorted((row["id"], other["id"]))
     existing = conn.execute(f"SELECT *, {offers.TRUSTED_AI_SQL} AS trusted FROM dup_pairs WHERE a=? AND b=?",
                             (a, b)).fetchone()
+    if evidence == _VISUAL and existing:
+        return None
     if existing and (existing["user_id"] or existing["trusted"] or existing["status"] in ("same", "repeat", "split", "linked")
                      or existing["status"] == "open"
                      and dupreview._model_hold(dupreview._read_ai(existing["ai"]), offers.review_confidence(existing["kind"])) is None
@@ -141,9 +158,9 @@ def _save(conn, row, other, evidence, ambiguous, *, historical=False):
     reasons = [evidence]
     if ambiguous:
         reasons.append(_COMPETING)
-    score = .95 if evidence != _ONE_FRAME else .86
+    score = {_ONE_FRAME: .86, _VISUAL: .80}.get(evidence, .95)
     now = int(time.time())
-    kind = offers.AMBIGUOUS_KIND if ambiguous else "offer_review"
+    kind = offers.VISUAL_KIND if evidence == _VISUAL else offers.AMBIGUOUS_KIND if ambiguous else "offer_review"
     if existing and existing["status"] == "diff" and evidence == _ONE_FRAME:
         return None
     if existing and existing["status"] == "open" and (
@@ -157,8 +174,8 @@ def _save(conn, row, other, evidence, ambiguous, *, historical=False):
             return "linked"
         reasons.append("Связь требует сверки с уже собранной группой")
         kind = offers.AMBIGUOUS_KIND
-    if historical:
-        # Историческая проверка улучшает выдачу, слабые находки остаются вне ручного разбора.
+    if historical or evidence == _VISUAL:
+        # Фоновая сверка каталога применяет только подтверждённые связи.
         saved = conn.execute("""INSERT OR IGNORE INTO dup_pairs(a,b,kind,score,why,status,created_at)
             VALUES (?,?,?,?,?,'history_pending',?)""", (a, b, kind, score, json.dumps(reasons, ensure_ascii=False), now))
         return "history_queued" if saved.rowcount else None

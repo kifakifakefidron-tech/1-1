@@ -1,8 +1,10 @@
 """Сравнение кадров интерьера, в том числе внутри коллажей."""
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 from itertools import groupby
 from pathlib import Path
 import re
@@ -17,6 +19,8 @@ _LOCAL = re.compile(r"/photos/(\d{1,10})/([a-f0-9]{16}\.(?:jpg|jpeg|png|webp))")
 _SCALES = ((1, 1), (.85, 1), (.68, 1), (1, .85), (1, .68), (.86, .86), (.73, .89), (.89, .73))
 _SIMILARITY = .92
 _PHOTO_LIMIT = 12
+_REVIEW_IMAGES_PER_CARD = 4
+_REVIEW_ORIGINALS_PER_CARD = 3
 
 
 @dataclass(frozen=True)
@@ -98,12 +102,8 @@ def _samples(frame):
 @lru_cache(maxsize=64)
 def _frames(path, modified, size):
     try:
-        with Image.open(path) as source:
-            if source.width * source.height > 30_000_000:
-                return ()
-            image = ImageOps.exif_transpose(source).convert("RGB")
-        image.thumbnail((320, 320), Image.Resampling.LANCZOS)
-        if min(image.size) < 28 or not _photo_content(image):
+        image = _load_photo(path, max_side=320)
+        if image is None or not _photo_content(image):
             return ()
         out = []
         for box in _boxes(image):
@@ -118,21 +118,84 @@ def _frames(path, modified, size):
         return ()
 
 
-def frames(urls):
-    out = []
+def _photo_files(urls):
     seen = set()
-    for url in urls[:_PHOTO_LIMIT]:
-        match = _LOCAL.fullmatch(url)
+    for index, url in enumerate(urls[:_PHOTO_LIMIT], 1):
+        match = _LOCAL.fullmatch(url) if isinstance(url, str) else None
         if not match or match[2] in seen:
             continue
-        seen.add(match[2])
         path = Path(config.PHOTOS_DIR) / match[1] / match[2]
         try:
             stat = path.stat()
         except OSError:
             continue
-        out.extend(_frames(path, stat.st_mtime_ns, stat.st_size))
+        seen.add(match[2])
+        yield index, path, stat.st_mtime_ns, stat.st_size
+
+
+def has_local_photo(urls):
+    return any(isinstance(url, str) and _LOCAL.fullmatch(url) for url in urls[:_PHOTO_LIMIT])
+
+
+def has_saved_photo(urls):
+    return next(_photo_files(urls), None) is not None
+
+
+def frames(urls):
+    out = []
+    for _, path, modified, size in _photo_files(urls):
+        out.extend(_frames(path, modified, size))
     return out
+
+
+def _load_photo(path, *, max_side):
+    with Image.open(path) as source:
+        if source.width * source.height > 30_000_000:
+            return None
+        image = ImageOps.exif_transpose(source).convert("RGB")
+    image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return image if min(image.size) >= 28 else None
+
+
+def _encode_photo(image):
+    jpeg = BytesIO()
+    image.save(jpeg, format="JPEG", quality=82)
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg.getvalue()).decode("ascii")
+
+
+@lru_cache(maxsize=32)
+def _review_views(path, modified, size):
+    try:
+        image = _load_photo(path, max_side=768)
+        if image is None:
+            return ()
+        preview = image.copy()
+        preview.thumbnail((320, 320), Image.Resampling.LANCZOS)
+        boxes = _boxes(preview)
+        views = [_encode_photo(image)]
+        if len(boxes) > 1:
+            sx, sy = image.width / preview.width, image.height / preview.height
+            for x, y, right, bottom in sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)[:2]:
+                tile = image.crop((round(x * sx), round(y * sy), round(right * sx), round(bottom * sy)))
+                if min(tile.size) >= 60:
+                    views.append(_encode_photo(tile))
+        return tuple(views)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return ()
+
+
+def review_images(urls):
+    """Целые фото для контекста и несколько крупных кадров из коллажа."""
+    originals, crops = [], []
+    for index, path, modified, size in _photo_files(urls):
+        views = _review_views(path, modified, size)
+        if not views:
+            continue
+        originals.append((index, 0, views[0]))
+        crops.extend((index, crop, url) for crop, url in enumerate(views[1:], 1))
+        if len(originals) == _REVIEW_ORIGINALS_PER_CARD:
+            break
+    return (originals + crops)[:_REVIEW_IMAGES_PER_CARD]
 
 
 def _same_frame(a, b):

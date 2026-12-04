@@ -209,6 +209,19 @@
         ${source(e.left_id, e.left_line, e.left)}${source(e.right_id, e.right_line, e.right)}</li>`).join("")}</ul></details>`;
   }
 
+  function photoEvidenceHTML(ai) {
+    const vision = ai?.vision;
+    if (vision?.status === "rejected") return "<small>DeepSeek вернул подсказку по текстам после отклонения фотографий.</small>";
+    if (vision?.status !== "compared") return "";
+    const frames = new Map(vision.frames.map((frame) => [frame.key, frame]));
+    const caption = (frame) => `№ ${frame.listing_id} · фото ${frame.photo}${frame.crop ? ` · кадр ${frame.crop}` : ""}`;
+    const matches = vision.matches.filter((match) => frames.has(match.a) && frames.has(match.b));
+    if (!matches.length) return `<small>Изображений проверено · ${n0(frames.size)}. Общие детали не подтверждены.</small>`;
+    return `<details class="dp-evidence"><summary>Сравнение фотографий · ${n0(frames.size)}</summary><ul>${matches.map((match) => `
+      <li><b>${esc(caption(frames.get(match.a)))} ↔ ${esc(caption(frames.get(match.b)))}</b>
+        <small>${esc(match.details.join(" · "))}</small></li>`).join("")}</ul></details>`;
+  }
+
   function aiHTML(p) {
     const verdict = AI_LABELS[p.ai?.verdict];
     if (verdict) {
@@ -221,7 +234,7 @@
       return `<div class="dp-ai ${p.ai.verdict}">${ic("sparkle")}<div class="dp-ai-copy">
         <span class="dp-ai-label">DeepSeek предлагает</span><strong>${verdict}</strong>
         ${kept ? `<small class="dp-ai-fresh">Свежая версия № ${kept} · ${esc(day(p.ai.keep_version_ts))}</small>` : ""}
-        ${p.ai.why ? `<small>${esc(p.ai.why)}</small>` : ""}${confidence}${evidenceHTML(p.ai)}
+        ${p.ai.why ? `<small>${esc(p.ai.why)}</small>` : ""}${confidence}${evidenceHTML(p.ai)}${photoEvidenceHTML(p.ai)}
         <small class="dp-ai-hold">${esc(reason)}</small>
         ${corrections.has(p.id) ? "<small>Выберите правильный вариант сверху. Сохраним его как исправление.</small>" : ""}
       </div></div>`;
@@ -370,7 +383,7 @@
         ${p.feedback ? `<small>${p.feedback === "accepted" ? "Подсказка подтверждена" : "Подсказка исправлена"}</small>` : ""}
         ${p.lesson?.note ? `<small>${esc(p.lesson.note)}</small>` : ""}
         ${p.ai?.verdict ? `<small>${p.ai_applied ? `${esc(AI_LABELS[p.ai.verdict])} · ${percent(p.ai.confidence)}`
-          : `DeepSeek предлагал ${esc(AI_LABELS[p.ai.verdict])}`}</small>` : ""}${evidenceHTML(p.ai)}</div>
+          : `DeepSeek предлагал ${esc(AI_LABELS[p.ai.verdict])}`}</small>` : ""}${evidenceHTML(p.ai)}${photoEvidenceHTML(p.ai)}</div>
       ${["auto", "same"].includes(p.status) ? `<button type="button" class="pill light" data-split="${p.id}">Разделить</button>`
         : (["diff", "market", "repeat", "linked", "unconfirmed"].includes(p.status) || p.kind === "manual_unlink")
           ? `<button type="button" class="pill light" data-reopen="${p.id}" data-reopen-tab="${p.offer_review ? "offers" : "open"}">${p.merged ? "Отменить объединение" : "Проверить вручную"}</button>` : ""}
