@@ -448,24 +448,24 @@
   // ─── жалобы ─────────────────────────────────────────────────────────────
   // 02.11 (Артём): жалоба сама ничего не снимает — объект на сайте, пока админ не решит; решения — кнопками в карточке жалобы
   const CM_REASON = { sold: "Продан или неактуален", wrong: "Неверные данные", address: "Неверный адрес или район", my_phone: "Это мой номер", photo: "Чужие фото", other: "Другое" };
-  const CM_STATUS = { new: "Новая", kept: "Оставили как есть", done: "Исправлено", hidden: "Сняли с сайта", deleted: "Удалили навсегда",
+  const CM_STATUS = { new: "Новая", kept: "Отклонили", rejected: "Отклонили", done: "Исправлено", hidden: "Сняли с сайта", deleted: "Удалили навсегда",
     restored: "Вернули на сайт" };
   const CM_OBJ = { active: ["ok", "на сайте"], hidden: ["warn", "снят вами"], deleted: ["bad", "удалён навсегда"], gone: ["off", "снят (продан / срок)"] };
   let cmShow = "new";
   // 16.11 (Артём): идеи и отзывы из «Поддержки» (reason 'feedback:<вид>', без объекта) — своя карточка и свои решения
   const FB_KIND = { idea: "Идея", ux: "Неудобно", bug: "Ошибка на сайте", other: "Другое" };
-  const FB_STATUS = { kept: "Прочитано", done: "Сделали — автору ушло уведомление" };
+  const FB_STATUS = { kept: "Прочитано", done: "Сделали", rejected: "Отклонили" };
   function feedbackCard(c, who) {
     const kind = String(c.reason).slice(9);
     const lines = (c.text || "").split("\n");
     const meta = lines.filter((l) => /^(Где|Можно связаться для уточнения): /.test(l));
     const text = lines.filter((l) => !meta.includes(l)).join("\n").trim();
-    const acts = c.status === "new" ? `
-        <button type="button" class="cm-b" data-cm-act="keep" data-c="${c.id}" title="Прочитали — убрать из новых">${icn("check")}Прочитано</button>
-        <button type="button" class="cm-b" data-cm-act="done" data-c="${c.id}" title="Сделали по совету — автору придёт уведомление">${icn("star")}Сделали</button>`
-      : `<span class="cm-done">${esc(FB_STATUS[c.status] || CM_STATUS[c.status] || c.status)}${c.decided_at ? ` · ${when(c.decided_at)}` : ""}</span>
-        ${c.status !== "done" ? `<button type="button" class="cm-b" data-cm-act="done" data-c="${c.id}">${icn("star")}Сделали</button>` : ""}
-        <button type="button" class="cm-b ghost" data-cm-act="reopen" data-c="${c.id}">Снова в новые</button>`;
+    const acts = `
+      ${c.status === "new" ? `<button type="button" class="cm-b ghost" data-cm-act="keep" data-c="${c.id}">${icn("check")}Прочитано</button>`
+        : `<span class="cm-done">${esc(FB_STATUS[c.status] || CM_STATUS[c.status] || c.status)}${c.decided_at ? ` · ${when(c.decided_at)}` : ""}</span>`}
+      ${c.status !== "done" ? `<button type="button" class="cm-b" data-cm-act="done" data-c="${c.id}" title="Автор получит уведомление">${icn("star")}Сделали</button>` : ""}
+      ${["new", "kept"].includes(c.status) ? `<button type="button" class="cm-b" data-cm-act="reject" data-c="${c.id}" title="Автор получит уведомление">${icn("x")}Отклонить</button>` : ""}
+      ${c.status !== "new" ? `<button type="button" class="cm-b ghost" data-cm-act="reopen" data-c="${c.id}">Снова в новые</button>` : ""}`;
     return `<article class="cm-card fb${c.status === "new" ? " new" : ""}">
       <div class="cm-obj cm-fb"><span class="cm-noph">${icn("chat")}</span>
         <span><b>Обратная связь</b><em class="cm-st fb-${esc(kind)}">${esc(FB_KIND[kind] || "Другое")}</em></span></div>
@@ -488,7 +488,7 @@
     const [oc, ot] = CM_OBJ[c.listing_state] || ["off", "объекта нет"];
     const photo = own[0];
     const acts = c.status === "new" ? `
-        <button type="button" class="cm-b" data-cm-act="keep" data-c="${c.id}" title="Жалоба не подтвердилась — объект остаётся">${icn("check")}Оставить</button>
+        <button type="button" class="cm-b" data-cm-act="keep" data-c="${c.id}" title="Жалоба не подтвердилась. Автор получит уведомление.">${icn("x")}Отклонить</button>
         <button type="button" class="cm-b" data-cm-act="done" data-c="${c.id}" title="Данные поправили — объект остаётся">${icn("edit")}Исправлено</button>
         ${c.listing_state === "active" ? `<button type="button" class="cm-b warn" data-cm-act="hide" data-c="${c.id}" title="Убрать с сайта; повтор поста не вернёт">${icn("eye")}Снять с сайта</button>
         <button type="button" class="cm-b bad" data-cm-act="delete" data-c="${c.id}" title="Навсегда: тот же текст и объект больше не появятся">${icn("trash")}Удалить навсегда</button>` : ""}`

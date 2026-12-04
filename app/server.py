@@ -1211,7 +1211,7 @@ FEEDBACK_KINDS = {"idea": "Идея", "ux": "Неудобно", "bug": "Ошиб
 def api_feedback(request: Request, body: dict | None = None):
     user, err = _need_user(request)
     if err:
-        return _err("Чтобы написать, войдите — так мы сможем ответить и сказать, когда сделаем.", 401)
+        return _err("Войдите, чтобы написать и получить уведомление о решении.", 401)
     if _too_often(request, "feedback", 8, 3600):
         return _err("Вы уже написали несколько сообщений — спасибо! Попробуйте ещё раз через час.", 429)
     body = body or {}
@@ -1637,41 +1637,55 @@ def api_admin_complaints(request: Request, body: dict | None = None):
 
 
 # 02.11 (Артём): жалобу разбирает админ. Решения: оставить как есть / исправлено / снять с сайта / удалить навсегда / вернуть на сайт
-COMPLAINT_ACTIONS = {"keep": "kept", "done": "done", "hide": "hidden", "delete": "deleted", "restore": "restored", "reopen": "new"}
+COMPLAINT_ACTIONS = {"keep": "kept", "reject": "rejected", "done": "done", "hide": "hidden",
+                     "delete": "deleted", "restore": "restored", "reopen": "new"}
+
+
+def _record_complaint_decisions(conn, status: str, where: str, params: tuple) -> None:
+    decided_at = None if status == "new" else int(time.time())
+    rows = conn.execute(f"""UPDATE complaints SET status = ?, decided_at = ?
+                            WHERE status != ? AND ({where})
+                            RETURNING id, listing_id, user_id, reason, text""",
+                        (status, decided_at, status, *params)).fetchall()
+    for row in rows:
+        notices.complaint_result(conn, row, status)
 
 
 def complaint_decide(conn, cid: int, action: str) -> dict:
-    row = conn.execute("SELECT * FROM complaints WHERE id = ?", (cid,)).fetchone()
-    if row is None or action not in COMPLAINT_ACTIONS:
-        return {"error": "Жалоба не найдена." if row is None else "Неизвестное действие."}
-    lid, now = row["listing_id"], int(time.time())
-    db.flush(conn)
-    if action == "hide" and lid:      # снять с сайта (как «удалил админ»; повтор поста не вернёт)
-        conn.execute("""UPDATE listings SET is_active = 0, hidden_reason = 'admin' WHERE id = ? AND is_active = 1""", (lid,))
-    elif action == "delete" and lid:  # навсегда: тот же текст и объект больше не появятся
-        ingest.ban_listing(conn, lid)
-    elif action == "restore" and lid:
-        if conn.execute("SELECT 1 FROM banned WHERE listing_id = ?", (lid,)).fetchone():
-            ingest.unban_listing(conn, lid)
-        conn.execute("""UPDATE listings SET is_active = 1, hidden_reason = NULL
-                        WHERE id = ? AND is_active = 0 AND COALESCE(hidden_reason, '') IN ('', 'admin')""", (lid,))
-    status = COMPLAINT_ACTIONS[action]
-    if lid and status != "new":   # 16.11: жалоба разобрана во вкладке «Жалобы» — из очереди «Жалобы на адрес» тоже
-        conn.execute("UPDATE listings SET addr_complaint = NULL WHERE id = ? AND addr_complaint = ?", (lid, cid))
-    if action in ("hide", "delete", "restore") and lid:   # объект снят/возвращён — все новые жалобы на него разобраны
-        conn.execute("UPDATE complaints SET status = ?, decided_at = ? WHERE listing_id = ? AND (status = 'new' OR id = ?)",
-                     (status, now, lid, cid))
-    else:
-        conn.execute("UPDATE complaints SET status = ?, decided_at = ? WHERE id = ?", (status, None if status == "new" else now, cid))
-    if action == "done" and str(row["reason"] or "").startswith("feedback:") and row["user_id"] and row["status"] != "done":
-        # 16.11: обратная связь — «Сделали» сообщает автору, что его совет учли
-        first = (row["text"] or "").split("\n")[0].strip()
-        notices.add(conn, row["user_id"], "feedback", "Спасибо — ваше предложение учли",
-                    "Сделали то, о чём вы писали в поддержку: «" + (first[:140] + ("…" if len(first) > 140 else "")) + "»",
-                    url="/contacts#feedback", dedup_s=0)
-    conn.commit()
-    act = conn.execute("SELECT is_active FROM listings WHERE id = ?", (lid,)).fetchone() if lid else None
-    return {"ok": True, "status": status, "listing_active": bool(act and act[0])}
+    status = COMPLAINT_ACTIONS.get(action)
+    if status is None:
+        return {"error": "Неизвестное действие."}
+    with conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT listing_id FROM complaints WHERE id = ?", (cid,)).fetchone()
+        if row is None:
+            return {"error": "Жалоба не найдена."}
+        lid = row["listing_id"]
+        listing = conn.execute("SELECT is_active, hidden_reason FROM listings WHERE id = ?", (lid,)).fetchone() if lid else None
+        bulk = action in ("hide", "delete", "restore")
+        if bulk and not listing:
+            return {"error": "Объект не найден."}
+        if action == "hide":
+            conn.execute("""UPDATE listings SET is_active = 0, hidden_reason = 'admin' WHERE id = ? AND is_active = 1""", (lid,))
+        elif action == "delete":
+            ingest.ban_listing(conn, lid, commit=False)
+        elif action == "restore":
+            if conn.execute("SELECT 1 FROM banned WHERE listing_id = ?", (lid,)).fetchone():
+                ingest.unban_listing(conn, lid, commit=False)
+            elif not listing["is_active"]:
+                if listing["hidden_reason"] not in (None, "", "admin"):
+                    return {"error": "Объект нельзя вернуть из этой жалобы."}
+                conn.execute("UPDATE listings SET is_active = 1, hidden_reason = NULL WHERE id = ?", (lid,))
+        if bulk:
+            _record_complaint_decisions(conn, status, "listing_id = ? AND (status = 'new' OR id = ?)", (lid, cid))
+        else:
+            _record_complaint_decisions(conn, status, "id = ?", (cid,))
+        if lid and status != "new":
+            conn.execute("""UPDATE listings SET addr_complaint = NULL WHERE id = ? AND EXISTS
+                            (SELECT 1 FROM complaints c WHERE c.id = listings.addr_complaint AND c.status != 'new')""", (lid,))
+        active = (action == "restore") if bulk else bool(listing and listing["is_active"])
+        return {"ok": True, "status": status, "listing_active": active}
 
 
 def complaints_list(conn, where: str = "1", args=(), limit: int = 300) -> list[dict]:
@@ -2607,8 +2621,7 @@ def api_admin_place(request: Request, body: dict | None = None):
     d["title"] = make_title(d)
     d["search_text"] = make_search_text(d)
     if row["addr_complaint"]:   # 16.11: жалоба «неверный адрес» разобрана на экране разбора
-        conn.execute("UPDATE complaints SET status = 'done', decided_at = ? WHERE id = ? AND status = 'new'",
-                     (int(time.time()), row["addr_complaint"]))
+        _record_complaint_decisions(conn, "done", "id = ? AND status = 'new'", (row["addr_complaint"],))
     conn.execute("""UPDATE listings SET complex = ?, district = ?, extra_districts = ?, search_text = ?, admin_fixed = 1,
                     district_src = NULL, place_conflict = NULL, parse_dispute = NULL, agent_fixed = NULL, addr_complaint = NULL, geo_status = CASE WHEN geo_status IN ('manual', 'learned', 'feed') THEN geo_status ELSE 'pending' END
                     WHERE id = ?""", (cx, district, json.dumps(extra, ensure_ascii=False), d["search_text"], lid))

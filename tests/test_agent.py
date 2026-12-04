@@ -618,9 +618,11 @@ def test_admin_sees_complainant_phone(env):
 def test_complaint_never_hides_listing_admin_decides(env):
     """02.11 (Артём): жалоба не снимает, не скрывает и не отправляет объект в архив — решает админ (оставить / снять / вернуть)."""
     c, conn, lid = env
-    u = accounts.upsert_phone_user(conn, "+79185550011")
-    c.cookies.set(server.SESSION, accounts.create_session(conn, u["id"]))
-    for reason in ("sold", "wrong", "my_phone", "other"):
+    first_author = _login(c, conn, email="complaint-r1@example.ru", paid=False)
+    for reason in ("sold", "wrong"):
+        assert c.post("/api/complaints", json={"listing_id": lid, "reason": reason, "text": "x"}).status_code == 200
+    second_author = _login(c, conn, email="complaint-r2@example.ru", paid=False)
+    for reason in ("my_phone", "other"):
         assert c.post("/api/complaints", json={"listing_id": lid, "reason": reason, "text": "x"}).status_code == 200
     row = conn.execute("SELECT is_active, hidden_reason FROM listings WHERE id = ?", (lid,)).fetchone()
     assert row["is_active"] == 1 and row["hidden_reason"] is None
@@ -632,14 +634,48 @@ def test_complaint_never_hides_listing_admin_decides(env):
     assert d["counts"]["new"] == 4 and all(i["listing_state"] == "active" for i in d["items"])
     first = d["items"][0]["id"]
     assert c.post("/api/admin/complaints", json={"id": first, "action": "keep"}).json()["status"] == "kept"
+    assert c.post("/api/admin/complaints", json={"id": first, "action": "keep"}).json()["status"] == "kept"
     assert conn.execute("SELECT is_active FROM listings WHERE id = ?", (lid,)).fetchone()[0] == 1
     # снять с сайта — все новые жалобы на объект разобраны; вернуть — объект снова на сайте
     second = c.get("/api/admin/complaints").json()["items"][0]["id"]
     assert c.post("/api/admin/complaints", json={"id": second, "action": "hide"}).json()["listing_active"] is False
     assert c.get("/api/admin/complaints").json()["counts"]["new"] == 0
+    assert c.post("/api/admin/complaints", json={"id": second, "action": "hide"}).json()["listing_active"] is False
+    for author in (first_author, second_author):
+        c.cookies.set(server.SESSION, accounts.create_session(conn, author["id"]))
+        inbox = c.get("/api/notices").json()
+        assert inbox["access"] is False
+        items = [n for n in inbox["items"] if n["kind"] == "feedback"]
+        own_ids = {i["id"] for i in d["items"] if i["user_id"] == author["id"]}
+        assert len(items) == len(own_ids) == 2
+        for i in own_ids:
+            notice = next(n for n in items if n["body"].startswith(f"Жалоба №{i} "))
+            expected = "Жалоба отклонена" if i == first else "Объект снят по жалобе"
+            assert notice["title"] == expected
+    c.cookies.set(server.SESSION, accounts.create_session(conn, admin["id"]))
     assert c.post("/api/admin/complaints", json={"id": second, "action": "restore"}).json()["listing_active"] is True
     # в окне объекта админ видит жалобы на него
     assert len(c.get(f"/api/listings/{lid}").json()["complaints"]) == 4
+
+
+def test_complaint_delete_and_notice_commit_together(env, monkeypatch):
+    c, conn, lid = env
+    _login(c, conn)
+    assert c.post("/api/complaints", json={"listing_id": lid, "reason": "wrong", "text": "Проверьте карточку"}).status_code == 200
+    cid = conn.execute("SELECT id FROM complaints").fetchone()[0]
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("notice insert failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server.notices, "add", fail)
+        with pytest.raises(RuntimeError, match="notice insert failed"):
+            server.complaint_decide(conn, cid, "delete")
+    assert conn.execute("SELECT status FROM complaints WHERE id = ?", (cid,)).fetchone()[0] == "new"
+    assert conn.execute("SELECT is_active FROM listings WHERE id = ?", (lid,)).fetchone()[0] == 1
+    assert not conn.execute("SELECT 1 FROM banned WHERE listing_id = ?", (lid,)).fetchone()
+    assert server.complaint_decide(conn, cid, "delete")["status"] == "deleted"
+    assert conn.execute("SELECT title FROM notices WHERE kind = 'feedback'").fetchone()[0] == "Объект удалён по жалобе"
 
 
 def test_feedback_reaches_admin_complaints(env):
@@ -662,9 +698,14 @@ def test_feedback_reaches_admin_complaints(env):
     d = c.get("/api/admin/complaints?status=feedback").json()
     assert d["counts"]["feedback"] == 1 and len(d["items"]) == 1
     assert d["items"][0]["who"]["phones"] == ["+7 918 555-00-99"]
-    assert c.post("/api/admin/complaints", json={"id": row["id"], "action": "done"}).json()["status"] == "done"
-    n = conn.execute("SELECT title, kind FROM notices WHERE user_id = ? AND kind = 'feedback'", (u["id"],)).fetchall()
-    assert len(n) == 1 and "учли" in n[0]["title"]
+    endpoint = "/api/admin/complaints"
+    assert c.post(endpoint, json={"id": row["id"], "action": "keep"}).json()["status"] == "kept"
+    assert not conn.execute("SELECT 1 FROM notices WHERE user_id = ?", (u["id"],)).fetchone()
+    assert c.post(endpoint, json={"id": row["id"], "action": "reject"}).json()["status"] == "rejected"
+    assert c.post(endpoint, json={"id": row["id"], "action": "reject"}).json()["status"] == "rejected"
+    assert c.post(endpoint, json={"id": row["id"], "action": "done"}).json()["status"] == "done"
+    n = conn.execute("SELECT title FROM notices WHERE user_id = ? AND kind = 'feedback' ORDER BY id", (u["id"],)).fetchall()
+    assert len(n) == 2 and n[0]["title"] == "Обращение отклонено" and "учли" in n[1]["title"]
     assert c.get("/api/admin/complaints").json()["counts"]["feedback"] == 0
 
 
@@ -690,7 +731,7 @@ def test_agent_fixes_place_admin_sees_and_confirms(env):
     жалоба «неверный адрес» → очередь «Жалобы на адрес»; «Сохранить» на /fix закрывает обе."""
     from app import brain, geo
     c, conn, lid = env
-    _login(c, conn)
+    author = _login(c, conn)
     _verify(c, conn)
     d = geo.canonical_district("ФМР")
     r = c.post(f"/api/agent/listings/{lid}", json={"district": "Нет-такого-района"})
@@ -718,3 +759,5 @@ def test_agent_fixes_place_admin_sees_and_confirms(env):
     counts = brain.counts(conn)
     assert counts["complaint"] == counts["agent"] == 0 and counts["fixed"] == 1
     assert conn.execute("SELECT status FROM complaints").fetchone()[0] == "done"
+    notice = conn.execute("SELECT title, listing_id FROM notices WHERE user_id = ? AND kind = 'feedback'", (author["id"],)).fetchone()
+    assert tuple(notice) == ("Жалоба обработана", lid)

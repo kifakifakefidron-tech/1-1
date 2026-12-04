@@ -7,7 +7,7 @@
   * sub     — доступ к номерам скоро закончится / закончился;
   * own     — свой объект агента: «ещё актуален?» (с кнопками) и «снят по сроку»;
   * plan    — напоминание о показе/созвоне из планера.
-  * feedback — «ваше предложение учли» (админ отметил обратную связь «Сделали»).
+  * feedback — решения администратора по жалобам и сообщениям в поддержку.
 Письма на почту дублируют самое важное (новые объекты по поиску, снижение цены, актуальность своего объекта).
 """
 from __future__ import annotations
@@ -78,6 +78,41 @@ def add(conn: sqlite3.Connection, user_id: int, kind: str, title: str, body: str
                  (user_id, now, kind, title[:200], body[:1000], url, listing_id,
                   json.dumps(actions, ensure_ascii=False) if actions else None))
     return True
+
+
+_COMPLAINT_RESULTS = {
+    "done": ("Жалоба обработана", "Администратор проверил данные карточки."),
+    "kept": ("Жалоба отклонена", "Администратор оставил карточку без изменений."),
+    "hidden": ("Объект снят по жалобе", "Администратор снял карточку с публикации."),
+    "deleted": ("Объект удалён по жалобе", "Администратор удалил карточку с сайта."),
+    "restored": ("Объект вернули на сайт", "Администратор пересмотрел решение по жалобе."),
+}
+
+
+def complaint_result(conn: sqlite3.Connection, row: sqlite3.Row, status: str) -> None:
+    """Сообщить автору об изменившемся решении в его уведомлениях."""
+    uid, lid = row["user_id"], row["listing_id"]
+    if not uid or status == "new":
+        return
+    if (row["reason"] or "").startswith("feedback:"):
+        if status not in ("done", "rejected"):
+            return
+        first = (row["text"] or "").partition("\n")[0].strip()
+        excerpt = f" «{first[:140]}{'…' if len(first) > 140 else ''}»" if first else ""
+        if status == "done":
+            title, body = "Спасибо — ваше предложение учли", f"Сделали то, о чём вы писали в поддержку{excerpt}."
+        else:
+            title, body = "Обращение отклонено", f"Администратор рассмотрел и отклонил ваше сообщение{excerpt}."
+        url, lid = "/contacts#feedback", None
+    else:
+        title, result = _COMPLAINT_RESULTS["kept" if status == "rejected" else status]
+        obj = f" по объекту №{lid}" if lid else ""
+        body = f"Жалоба №{row['id']}{obj}. {result}"
+        if status in ("hidden", "deleted"):
+            lid = None
+        url = f"/?open={lid}" if lid else None
+    if conn.execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone():
+        add(conn, uid, "feedback", title, body, url=url, listing_id=lid, dedup_s=0)
 
 
 def unread(conn: sqlite3.Connection, user_id: int, *, access: bool = True) -> int:

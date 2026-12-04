@@ -1036,7 +1036,7 @@ def set_price(conn: sqlite3.Connection, listing_id: int, price: int, user_id: in
     return {"ok": True, "price": price, "price_doubt": False, "learned": n, "learned_notation": learned_notation}
 
 
-def ban_listing(conn: sqlite3.Connection, listing_id: int) -> dict:
+def ban_listing(conn: sqlite3.Connection, listing_id: int, *, commit: bool = True) -> dict:
     """Админ удалил объект навсегда: скрыть и запомнить его тексты — повторы и тот же объект больше не появятся."""
     r = conn.execute("SELECT * FROM listings WHERE id = ?", (listing_id,)).fetchone()
     if r is None:
@@ -1053,7 +1053,8 @@ def ban_listing(conn: sqlite3.Connection, listing_id: int) -> dict:
     conn.executemany("INSERT OR IGNORE INTO banned (kind, key, listing_id, title, ts) VALUES (?,?,?,?,?)",
                      [(k, v, listing_id, r["title"], now) for k, v in keys])
     conn.execute("UPDATE listings SET is_active = 0, hidden_reason = 'admin' WHERE id = ?", (listing_id,))
-    conn.commit()
+    if commit:
+        conn.commit()
     return {"ok": True, "keys": len(keys)}
 
 
@@ -1197,11 +1198,12 @@ def banned_photos(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in conn.execute("SELECT key FROM banned WHERE kind = 'photo'")}
 
 
-def unban_listing(conn: sqlite3.Connection, listing_id: int) -> None:
+def unban_listing(conn: sqlite3.Connection, listing_id: int, *, commit: bool = True) -> None:
     conn.execute("DELETE FROM banned WHERE listing_id = ?", (listing_id,))
     conn.execute("UPDATE listings SET is_active = 1, hidden_reason = NULL, last_seen = MAX(last_seen, ?) WHERE id = ?",
                  (int(time.time()), listing_id))
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def fix_rent_rule(conn: sqlite3.Connection) -> dict:

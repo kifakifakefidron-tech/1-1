@@ -443,12 +443,20 @@
   function photosHTML() {
     const photos = o.photos || [], busy = saving || preparingPhotos;
     const full = photos.length >= data.max_photos;
-    const list = photos.map((u, i) => `<div class="my-ph"><img src="${esc(u)}" alt="">${i === 0 ? `<em>Обложка</em>` : ""}
+    const list = photos.map((u, i) => `<div class="my-ph"${isNew ? ` data-photo-index="${i}" draggable="${!busy}"` : ""}>
+      <img src="${esc(u)}" alt="Фото ${i + 1}" draggable="false">
+      ${i === 0 ? `<em>Обложка</em>` : isNew ? `<button type="button" class="my-ph-cover" data-photo-cover="${i}"
+        aria-label="Сделать фото ${i + 1} обложкой" ${busy ? "disabled" : ""}>На обложку</button>` : ""}
       <button type="button" data-photo-del="${i}" aria-label="Удалить фото ${i + 1}" ${busy ? "disabled" : ""}>${ic("x")}</button></div>`).join("");
-    return `<div class="my-drop" id="myDrop"><div class="my-phs">${list}
-        <input type="file" accept="image/*" multiple hidden id="myFiles" ${busy || full ? "disabled" : ""}>
-        <button type="button" class="my-ph add" data-photo-pick ${busy || full ? "disabled" : ""}>${ic("plus")}<span>Добавить фото</span></button></div>
-      <p class="my-hint">${photos.length} из ${data.max_photos} · Перетащите фото сюда или выберите файлы. Первое фото станет обложкой.</p></div>`;
+    return `<div class="my-drop" id="myDrop">
+      <input type="file" accept="image/*" multiple hidden id="myFiles" ${busy || full ? "disabled" : ""}>
+      <button type="button" class="my-photo-pick" data-photo-pick aria-label="Добавить фото" ${busy || full ? "disabled" : ""}>
+        ${ic("plus")}<span><strong>${full ? "Достигнут лимит фото" : "Добавить фото"}</strong>
+          <small>${full ? "Удалите снимок, чтобы добавить новый." : "Перетащите фото сюда или выберите файлы"}</small></span>
+      </button>
+      ${photos.length ? `<div class="my-phs">${list}</div>` : ""}
+      <p class="my-hint">${photos.length} из ${data.max_photos} · ${isNew && photos.length > 1
+        ? "Перетаскивайте снимки, чтобы менять порядок. Первое фото станет обложкой." : "Первое фото станет обложкой."}</p></div>`;
   }
   function videoControlsHTML() {
     const current = o.video_url && pendingVideo !== null;
@@ -591,14 +599,77 @@
     updateAddressPoint();
     updatePreview();
   }
+  const isFileDrag = (event) => event.dataTransfer?.types.includes("Files") || !!event.dataTransfer?.files.length;
+  function moveDraftPhoto(from, to) {
+    if (!isNew || saving || preparingPhotos || from === to || !o.photos[from] || !o.photos[to]) return;
+    const [photo] = o.photos.splice(from, 1);
+    o.photos.splice(to, 0, photo);
+    refreshPhotos();
+  }
   function bindPhotos() {
     const drop = $("myDrop");
-    if (drop) {
-      ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
-      ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
-      drop.addEventListener("drop", (e) => addPhotos([...e.dataTransfer.files].filter((x) => x.type.startsWith("image/"))));
-      $("myFiles").addEventListener("change", (e) => { addPhotos([...e.target.files]); e.target.value = ""; });
-    }
+    if (!drop) return;
+    let dragged = null, over = null;
+    const highlight = (target) => {
+      if (over === target) return;
+      over?.classList.remove("photo-over");
+      over = target;
+      over?.classList.add("photo-over");
+    };
+    const finish = () => {
+      highlight(null);
+      dragged?.classList.remove("photo-moving");
+      dragged = null;
+      drop.classList.remove("over");
+    };
+    drop.addEventListener("dragstart", (e) => {
+      const card = e.target.closest("[data-photo-index]");
+      if (!card || saving || preparingPhotos) { e.preventDefault(); return; }
+      dragged = card;
+      dragged.classList.add("photo-moving");
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("application/x-1plus1-photo", card.dataset.photoIndex);
+    });
+    drop.addEventListener("dragover", (e) => {
+      if (isFileDrag(e)) {
+        e.preventDefault();
+        const ready = !$("myFiles").disabled;
+        e.dataTransfer.dropEffect = ready ? "copy" : "none";
+        drop.classList.toggle("over", ready);
+      } else if (dragged) {
+        const target = e.target.closest("[data-photo-index]");
+        e.preventDefault();
+        highlight(target === dragged ? null : target);
+        e.dataTransfer.dropEffect = over ? "move" : "none";
+      }
+    });
+    drop.addEventListener("dragleave", (e) => {
+      if (!drop.contains(e.relatedTarget)) {
+        drop.classList.remove("over");
+        highlight(null);
+      }
+    });
+    drop.addEventListener("drop", (e) => {
+      if (isFileDrag(e)) {
+        e.preventDefault();
+        finish();
+        addPhotos([...e.dataTransfer.files]);
+      } else if (dragged) {
+        e.preventDefault();
+        const target = e.target.closest("[data-photo-index]");
+        if (target) moveDraftPhoto(Number(dragged.dataset.photoIndex), Number(target.dataset.photoIndex));
+        finish();
+      }
+    });
+    drop.addEventListener("dragend", finish);
+    $("myFiles").addEventListener("change", (e) => { addPhotos([...e.target.files]); e.target.value = ""; });
+  }
+  for (const type of ["dragover", "drop"]) {
+    document.addEventListener(type, (e) => {
+      if (!$("myDrop") || e.defaultPrevented || !isFileDrag(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "none";
+    });
   }
   async function writeNice() {   // «Написать красиво»: нейросеть пишет продающий текст по параметрам
     const btn = $("myAi"), box = $("myAiBox");
@@ -628,7 +699,7 @@
     const btn = document.querySelector(".my-save");
     btn.disabled = !!text;
     btn.textContent = text || (isNew ? "Опубликовать" : "Сохранить");
-    document.querySelectorAll("#myVideoControls input, #myVideoControls button, [name=kinescope_url], .my-status, [data-photo-del]")
+    document.querySelectorAll("#myVideoControls input, #myVideoControls button, [name=kinescope_url], .my-status, [data-photo-del], [data-photo-cover]")
       .forEach((el) => { el.disabled = !!text; });
     document.querySelectorAll("#myFiles, [data-photo-pick]").forEach((el) => {
       el.disabled = !!text || (o.photos || []).length >= data.max_photos;
@@ -838,6 +909,10 @@
     }
     if (t.hasAttribute("data-photo-pick")) {
       $("myFiles").click();
+      return;
+    }
+    if (t.hasAttribute("data-photo-cover")) {
+      moveDraftPhoto(Number(t.dataset.photoCover), 0);
       return;
     }
     if (t.hasAttribute("data-photo-del")) {
