@@ -12,7 +12,9 @@ COPY app ./app
 COPY web ./web
 COPY tools ./tools
 
-RUN useradd --create-home --uid 1000 strely && mkdir -p /app/data && chown strely /app/data
+RUN chmod -R a+rX /app/app /app/web /app/tools \
+    && useradd --create-home --uid 1000 strely \
+    && mkdir -p /app/data && chown strely /app/data
 USER strely
 
 EXPOSE 8090
