@@ -205,16 +205,24 @@ def run(conn, limit=80, budget_s=4.0):
     for lid in targets:
         row = rows.get(lid)
         evidence = _evidence(row, _neighbors(row, rows, buckets), agents) if row else ()
+        for other, signal, ambiguous in evidence:
+            # Каждая связь сверяется с актуальными карточками и сохраняется
+            # отдельно, освобождая запись между связями.
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = conn.execute(f"SELECT {_COLS} FROM listings WHERE id=? AND {_FLATS}", (lid,)).fetchone()
+                if current != row:
+                    break
+                latest = conn.execute(f"SELECT {_COLS} FROM listings WHERE id=? AND {_FLATS}", (other["id"],)).fetchone()
+                outcome = (_save(conn, row, other, signal, ambiguous,
+                                 historical=lid in historical and lid not in pending) if latest == other else None)
+            if outcome:
+                stats[outcome] += 1
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            current = conn.execute(f"SELECT {_COLS} FROM listings WHERE id=? AND {_FLATS}", (lid,)).fetchone()
-            if current == row:
-                for other, signal, ambiguous in evidence:
-                    latest = conn.execute(f"SELECT {_COLS} FROM listings WHERE id=? AND {_FLATS}", (other["id"],)).fetchone()
-                    if latest == other and (outcome := _save(conn, row, other, signal, ambiguous,
-                                                              historical=lid in historical and lid not in pending)):
-                        stats[outcome] += 1
-                if lid in pending:
+            if lid in pending:
+                current = conn.execute(f"SELECT {_COLS} FROM listings WHERE id=? AND {_FLATS}", (lid,)).fetchone()
+                if current == row:
                     conn.execute("DELETE FROM offer_changes WHERE listing_id=? AND revision=?", (lid, pending[lid]))
             if lid in historical:
                 completed.add(lid)

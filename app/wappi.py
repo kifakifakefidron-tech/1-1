@@ -10,6 +10,7 @@ WhatsApp умеет отдавать сообщения сразу из всех
 """
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import re
@@ -42,9 +43,13 @@ class WappiError(Exception):
 
 def _get(path: str, params: dict, token: str) -> dict | list:
     url = f"{BASE}{path}?{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(url, headers={"Authorization": token, "Accept": "application/json"})
+    headers = {"Authorization": token, "Accept": "application/json", "Accept-Encoding": "gzip"}
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read())
+        if resp.headers.get("Content-Encoding", "").strip().lower() == "gzip":
+            with gzip.GzipFile(fileobj=resp) as decoded:
+                return json.load(decoded)
+        return json.load(resp)
 
 
 # 26.10 («Wappi tg не отвечает 1295 мин: peer not found»): ошибка ОДНОГО чата (номер вышел из группы, группу удалили) —
@@ -60,7 +65,14 @@ def _call(profile: str, path: str, params: dict, token: str, chat: str | None = 
     try:
         return _get(path, params, token)
     except urllib.error.HTTPError as e:
-        body = e.read()[:300]
+        try:
+            if e.headers and e.headers.get("Content-Encoding", "").strip().lower() == "gzip":
+                with gzip.GzipFile(fileobj=e) as decoded:
+                    body = decoded.read(300)
+            else:
+                body = e.read(300)
+        except (OSError, EOFError):
+            body = b""
         hint = ""
         if b"token" in body.lower():
             hint = " — Wappi не принял токен: проверьте WAPPI_TOKEN_* в .env"
@@ -73,7 +85,7 @@ def _call(profile: str, path: str, params: dict, token: str, chat: str | None = 
             return None
         log.error("Wappi %s %s: HTTP %s %s%s", profile, path, e.code, body, hint)
         errors[profile] = f"HTTP {e.code} {body.decode(errors='replace')}{hint}"
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+    except (OSError, EOFError, ValueError) as e:
         log.error("Wappi %s %s: %s", profile, path, e)
         errors[profile] = str(e)
     return None

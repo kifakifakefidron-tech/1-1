@@ -9,7 +9,7 @@ import json
 import threading
 import time
 
-from . import agent, applet, config, db, feed, geocode, hooks, ingest, llm, mailer, notify, phonegroups, region, wappi
+from . import admin_digest, agent, applet, config, db, feed, geocode, hooks, ingest, llm, mailer, notify, phonegroups, region, wappi
 
 log = logging.getLogger("worker")
 
@@ -386,9 +386,10 @@ def _pipeline_loop(stop, task, interval: float, *args, busy_delay: float | None 
                     delay = busy_delay
                 else:
                     delay = max(0.5, interval - (time.monotonic() - started))
-            except Exception:  # noqa: BLE001
+            except Exception as error:  # noqa: BLE001
                 if conn is not None:
                     conn.rollback()
+                admin_digest.record_lock(task.__name__, error)
                 log.exception("Сбой этапа %s, этап повторится", task.__name__)
             stop.wait(delay)
     finally:
@@ -415,9 +416,10 @@ def _review_loop(stop: threading.Event, offer_queue=None, *, cached_only=False) 
                 if any(stats.values()):
                     log.info("DeepSeek · %s · %s", name, stats)
                 worked = bool(stats.get("applied") or stats.get("manual"))
-            except Exception:  # noqa: BLE001
+            except Exception as error:  # noqa: BLE001
                 if conn is not None:
                     conn.rollback()
+                admin_digest.record_lock("review", error)
                 log.exception("Авторазбор DeepSeek не прошёл (%s)", name)
             newest_first = not newest_first
             stop.wait(0.3 if worked else 2)
@@ -446,6 +448,8 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             log.exception("исправление базы не удалось")
     stop = threading.Event()
+    if admin_digest.enabled():
+        threading.Thread(target=admin_digest.run, args=(stop,), name="admin-digest", daemon=True).start()
     if config.WAPPI_ENABLED:
         profiles = tuple(dict.fromkeys(config.WAPPI_PROFILES))
         first_wa = next((p for p in profiles if p.startswith("wa:")), None)
@@ -483,7 +487,8 @@ def main() -> None:
             except Exception:  # noqa: BLE001
                 pass
             try:
-                notify.alert(conn, "worker", f"Ошибка в фоновой работе сайта: {e!r}"[:500], every_s=3600)
+                if not admin_digest.record_lock("main", e):
+                    notify.alert(conn, "worker", f"Ошибка в фоновой работе сайта: {e!r}"[:500], every_s=3600)
             except Exception:  # noqa: BLE001
                 pass
         # Период обработки карт, индексов и других обслуживающих задач независим от опроса Wappi.

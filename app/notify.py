@@ -1,4 +1,4 @@
-"""Уведомления в Telegram о сбоях и короткая сводка раз в день.
+"""Уведомления о сбоях и сводка владельцу.
 
 Бот создаётся в @BotFather, токен — в .env (TELEGRAM_BOT_TOKEN). Получатель
 (TELEGRAM_ADMIN, ник без @) пишет боту /start — сервис бота (app/bot.py) запоминает
@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import config, db, mailer, tg
+from . import admin_digest, config, db, mailer, tg
 
 log = logging.getLogger(__name__)
 
@@ -35,16 +35,14 @@ def _chat_id(conn: sqlite3.Connection) -> str | None:
     return db.get_state(conn, "tg_admin_chat")
 
 
-def send(conn: sqlite3.Connection, text: str) -> bool:
-    """Сначала Telegram; если он недоступен или чат не известен — письмо на почту владельца."""
+def send(conn: sqlite3.Connection, text: str, *, key="notice") -> bool:
+    """Собрать сообщение в почтовую сводку и доставить настроенное уведомление в Telegram."""
     db.flush(conn)
+    queued = admin_digest.enqueue(key, text)
     chat = _chat_id(conn)
     if chat and _api("sendMessage", {"chat_id": chat, "text": text, "disable_web_page_preview": True}):
         return True
-    to = config.ALERT_EMAIL or next(iter(sorted(config.ADMIN_EMAILS)), "")
-    if to and mailer.available():
-        return mailer.send_text(to, "1+1: " + text.splitlines()[0][:80], text, force=True)   # сбои — всегда
-    return False
+    return queued
 
 
 def alert(conn: sqlite3.Connection, key: str, text: str, every_s: int = 3 * 3600) -> None:
@@ -53,7 +51,7 @@ def alert(conn: sqlite3.Connection, key: str, text: str, every_s: int = 3 * 3600
     last = int(db.get_state(conn, f"alert:{key}") or 0)
     if now - last < every_s:
         return
-    if send(conn, "⚠️ " + text):
+    if send(conn, "⚠️ " + text, key=key):
         db.set_state(conn, f"alert:{key}", str(now))
 
 
@@ -61,11 +59,13 @@ def resolve(conn: sqlite3.Connection, key: str, text: str) -> None:
     """Сообщить, что проблема ушла (если о ней тревожили)."""
     if db.get_state(conn, f"alert:{key}") not in (None, "0"):
         db.set_state(conn, f"alert:{key}", "0")
-        send(conn, "✅ " + text)
+        send(conn, "✅ " + text, key=key)
 
 
 def daily_summary(conn: sqlite3.Connection) -> None:
-    """Сводка раз в сутки, около 9:00 по Москве."""
+    """Суточная сводка для установки, где настроен только Telegram."""
+    if admin_digest.enabled():
+        return
     now = int(time.time())
     msk_hour = time.gmtime(now + 3 * 3600).tm_hour
     today = time.strftime("%Y-%m-%d", time.gmtime(now + 3 * 3600))

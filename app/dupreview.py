@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -1037,12 +1038,34 @@ def run(conn: sqlite3.Connection) -> dict:
 
 # ---------------------------------------------------------------- для страницы /dups
 
-def _covered_pairs(conn: sqlite3.Connection) -> str:
+# Короткий снимок используется при выборе работы. При применении решения
+# проверяются свежие данные в транзакции.
+_covered_background_lock = threading.Lock()
+_covered_background_snapshot = None
+
+
+def _background_review_groups(conn: sqlite3.Connection):
+    global _covered_background_snapshot
+    path = conn.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()[0]
+    if not path or conn.in_transaction:
+        return offers.review_group_ids(conn)
+    with _covered_background_lock:
+        now = time.monotonic()
+        saved = _covered_background_snapshot
+        if saved is not None and saved[0] == path and now < saved[1]:
+            return saved[2]
+        groups = offers.review_group_ids(conn)
+        _covered_background_snapshot = (path, time.monotonic() + 10, groups)
+        return groups
+
+
+def _covered_pairs(conn: sqlite3.Connection, *, background=False) -> str:
     if not conn.execute("""SELECT 1 FROM dup_pairs WHERE status IN ('market','linked')
         AND (user_id>0 OR kind=? OR CASE WHEN json_valid(ai) THEN json_extract(ai,'$.applied') END=1) LIMIT 1""",
                         (offers.VERIFIED_KIND,)).fetchone():
         return "[]"
-    manual, verified = offers.review_group_ids(conn)
+    group_ids = _background_review_groups if background else offers.review_group_ids
+    manual, verified = group_ids(conn)
     if not manual and not verified:
         return "[]"
     ids = [pid for pid, a, b, kind in conn.execute("""SELECT id,a,b,kind FROM dup_pairs
@@ -2624,9 +2647,14 @@ def review_ai(conn: sqlite3.Connection, pid: int, *, wait_for_db: bool = False,
     if not result.get("ai"):
         return result
     db.flush(conn)
+    # Читаем согласованный снимок без блокировки других записей. Если база
+    # изменилась, штатный повтор заново сверит пару под BEGIN IMMEDIATE.
+    deferred = learned and not interactive
 
     def apply():
-        conn.execute("BEGIN IMMEDIATE")
+        nonlocal deferred
+        conn.execute("BEGIN" if deferred else "BEGIN IMMEDIATE")
+        deferred = False
         pair = conn.execute("SELECT * FROM dup_pairs WHERE id=?", (pid,)).fetchone()
         if pair is None or pair["status"] not in _review_statuses(refresh):
             return {"ok": True, "stale": True}
@@ -2940,10 +2968,10 @@ def _learned_review_ids(conn: sqlite3.Connection, limit: int, *, cached_only=Fal
     params = (int(time.time()) - _AI_LEASE_SECONDS,)
     if limit <= 0 or not conn.execute(select + " LIMIT 1", params).fetchone():
         return []
-    covered = _covered_pairs(conn)
+    db.flush(conn)
+    covered = _covered_pairs(conn, background=True)
     select += " AND p.id NOT IN (SELECT value FROM json_each(?))"
     order = "p.id DESC" if newest_first else "(p.learning_slot IS 1) DESC,p.id"
-    db.flush(conn)
     rows = conn.execute(select + f"""
         ORDER BY CASE WHEN json_valid(p.ai) THEN COALESCE(({_CONFIDENT_HINT}),0) ELSE 0 END DESC,
             {order} LIMIT ?""", (*params, covered, limit)).fetchall()
@@ -2951,11 +2979,18 @@ def _learned_review_ids(conn: sqlite3.Connection, limit: int, *, cached_only=Fal
         return []
 
     def reserve():
-        conn.execute("BEGIN IMMEDIATE")
-        return [pid for pid, ai, slot in rows if conn.execute("""
-            UPDATE dup_pairs SET learning_slot=1
-            WHERE id=? AND status='open' AND ai IS ? AND learning_slot IS ?
-            RETURNING id""", (pid, ai, slot)).fetchone()]
+        selected = []
+        for pid, ai, slot in rows:
+            if slot == 1:
+                current = conn.execute("""SELECT id FROM dup_pairs
+                    WHERE id=? AND status='open' AND ai IS ? AND learning_slot=1""", (pid, ai)).fetchone()
+            else:
+                current = conn.execute("""UPDATE dup_pairs SET learning_slot=1
+                    WHERE id=? AND status='open' AND ai IS ? AND learning_slot IS ?
+                    RETURNING id""", (pid, ai, slot)).fetchone()
+            if current:
+                selected.append(pid)
+        return selected
 
     return _write_review(conn, reserve, wait_for_db=False)
 
