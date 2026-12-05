@@ -550,19 +550,46 @@ def decide(conn: sqlite3.Connection, pid: int, verdict: str, user_id: int = 0, k
         proposed = snapshot["ai"].get("verdict")
         if ai_feedback == "accepted" and proposed != verdict:
             return {"ok": False, "error": "Подсказка изменилась. Проверьте её перед подтверждением."}
-        if ai_feedback == "rejected" and (proposed not in _AI_VERDICTS or proposed != seen_verdict or proposed == verdict):
+        if ai_feedback == "rejected" and seen_verdict == verdict:
             return {"ok": False, "error": "Выберите решение, которое отличается от показанной подсказки."}
         if seen_verdict is not None:
             proposed = proposed if proposed == seen_verdict else None
             snapshot["seen_verdict"] = proposed
-        if ai_feedback or proposed in dup_learning.LABELS:
-            snapshot["feedback"] = ai_feedback or ("accepted" if proposed == verdict else "rejected")
+        if ai_feedback == "accepted":
+            snapshot["feedback"] = "accepted"
+        elif proposed in dup_learning.LABELS or (ai_feedback == "rejected" and proposed in _AI_VERDICTS):
+            snapshot["feedback"] = "accepted" if proposed == verdict else "rejected"
         if lesson:
             snapshot["lesson"] = lesson
     result = _decide(conn, pid, verdict, user_id, keep_id)
     if result["ok"] and snapshot is not None:
         record_review_action(conn, pid, "manual", verdict, snapshot, user_id=user_id, keep_id=result.get("keep_id"))
     return result
+
+
+def save_manual_decision(conn: sqlite3.Connection, pid: int, verdict: str, user_id: int,
+                         keep_id: int | None = None, *, lesson: dict | None = None,
+                         ai_feedback: str | None = None, seen_verdict: str | None = None) -> dict:
+    """Явный выбор администратора имеет приоритет над автозакрытием той же пары."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if verdict in (*dup_learning.LABELS, "same") and ai_feedback != "accepted":
+            previous = conn.execute("""SELECT status,drop_id,undo FROM dup_pairs
+                WHERE id=? AND COALESCE(user_id,0)=0
+                  AND status IN ('diff','repeat','market','linked','unconfirmed')""", (pid,)).fetchone()
+            if previous:
+                if (previous["status"] == "repeat" and previous["drop_id"] is not None
+                        and not {"photos", "events"} <= _read_ai(previous["undo"]).keys()):
+                    return {"ok": False, "stale": True,
+                            "error": "Пара уже объединена. Проверьте запись в истории решений."}
+                reopened = _decide(conn, pid, "reopen", 0, None)
+                if not reopened["ok"]:
+                    return reopened
+        result = decide(conn, pid, verdict, user_id, keep_id,
+                        lesson=lesson, ai_feedback=ai_feedback, seen_verdict=seen_verdict)
+        if not result["ok"]:
+            conn.rollback()
+        return result
 
 
 def _decide(conn: sqlite3.Connection, pid: int, verdict: str, user_id: int, keep_id: int | None) -> dict:
@@ -623,21 +650,24 @@ def _decide(conn: sqlite3.Connection, pid: int, verdict: str, user_id: int, keep
 
 def _queue_peer_pairs(conn: sqlite3.Connection, pid: int) -> None:
     a, b = conn.execute("SELECT a,b FROM dup_pairs WHERE id=?", (pid,)).fetchone()
-    groups = offers.groups(conn)
+    groups = None
     for pivot, target in ((a, b), (b, a)):
         current = conn.execute(f"SELECT {offers.MATCH_FIELDS} FROM listings WHERE id=?", (target,)).fetchone()
         peers = conn.execute(f"""SELECT {offers.MATCH_FIELDS} FROM listings WHERE is_active=1 AND id!=?
             AND id IN (SELECT b FROM dup_pairs WHERE a=? AND status='market'
                        UNION SELECT a FROM dup_pairs WHERE b=? AND status='market')""", (target, pivot, pivot))
         for peer in peers:
-            if target in groups and groups[target] is groups.get(peer["id"]):
+            if (offers.review_price_gap(current, peer) or current["deal"] != peer["deal"]
+                    or offers.property_type(current["type"]) != offers.property_type(peer["type"])):
                 continue
-            if offers.review_price_gap(current, peer) or current["deal"] != peer["deal"] or offers.property_type(current["type"]) != offers.property_type(peer["type"]):
-                continue
-            if offers._conflicts(current, peer, offers.place_keys(current), offers.place_keys(peer), for_review=True):
+            if offers._conflicts(current, peer, offers.place_keys(current), offers.place_keys(peer)):
                 continue
             if offers.same_unit_details(current, peer):
                 continue  # полные совпадающие характеристики уже проверяются при построении группы
+            if groups is None:
+                groups = offers.groups(conn)
+            if target in groups and groups[target] is groups.get(peer["id"]):
+                continue
             conn.execute("""INSERT OR IGNORE INTO dup_pairs(a,b,kind,score,why,status,created_at)
                 VALUES (?,?,'offer_peer',0.85,?,'open',?)""", (*_pair_key(target, peer["id"]),
                 json.dumps([f"Обе карточки связаны с объявлением № {pivot}"], ensure_ascii=False), int(time.time())))
@@ -2658,7 +2688,7 @@ def review_ai(conn: sqlite3.Connection, pid: int, *, wait_for_db: bool = False,
         pair = conn.execute("SELECT * FROM dup_pairs WHERE id=?", (pid,)).fetchone()
         if pair is None or pair["status"] not in _review_statuses(refresh):
             return {"ok": True, "stale": True}
-        if pair["user_id"] and not learned:
+        if pair["user_id"]:
             return result
         if learned and not interactive and pair["learning_slot"] != 1:
             return result

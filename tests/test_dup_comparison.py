@@ -1404,6 +1404,85 @@ def test_rejected_pairs_leave_the_other_candidates_for_review(conn):
     assert dupreview.decide(conn, p3, "diff", 1)["stale"]
 
 
+def test_admin_links_offers_when_deepseek_is_waiting_and_peer_is_blocked(conn, monkeypatch):
+    from app import server
+
+    pivot, peer, target = [listing(conn, f"+7900000000{i}") for i in range(1, 4)]
+    linked = pair(conn, pivot, peer, status="market")
+    blocked = pair(conn, peer, target, status="diff")
+    conn.execute("UPDATE dup_pairs SET user_id=7 WHERE id IN (?,?)", (linked, blocked))
+    pid = pair(conn, pivot, target, kind="offer_review")
+    cards = [dupreview._card(conn, lid) for lid in (pivot, target)]
+    ai = {"verdict": "unsure", "question": "Уточните номер квартиры.",
+          "signature": dupreview._ai_signature(cards)}
+    conn.execute("UPDATE dup_pairs SET ai=? WHERE id=?", (json.dumps(ai), pid))
+    conn.commit()
+
+    monkeypatch.setattr(server, "_need_admin", lambda request: ({"id": 7}, None))
+    monkeypatch.setattr(server.db, "get", lambda: conn)
+    response = server.api_admin_dups(server.Request({"type": "http", "method": "POST"}),
+                                    {"id": pid, "verdict": "market", "seen_verdict": "unsure"})
+
+    assert response.status_code == 200
+    assert json.loads(response.body) == {"ok": True, "status": "market"}
+    saved = conn.execute("SELECT status,user_id FROM dup_pairs WHERE id=?", (pid,)).fetchone()
+    assert tuple(saved) == ("market", 7)
+    assert conn.execute("SELECT status FROM dup_pairs WHERE id=?", (blocked,)).fetchone()[0] == "diff"
+    assert conn.execute("SELECT SUM(is_active) FROM listings").fetchone()[0] == 3
+
+
+def test_admin_can_override_committed_auto_merge_and_failed_choice_is_atomic(conn):
+    original, fresh = listing(conn), listing(conn)
+    pid = pair(conn, original, fresh)
+    assert dupreview.decide(conn, pid, "repeat", keep_id=fresh)["ok"]
+    conn.commit()
+
+    bad_choice = dupreview.save_manual_decision(conn, pid, "repeat", 7, keep_id=0)
+    assert not bad_choice["ok"]
+    saved = conn.execute("SELECT status,user_id,keep_id FROM dup_pairs WHERE id=?", (pid,)).fetchone()
+    assert tuple(saved) == ("repeat", 0, fresh)
+    assert conn.execute("SELECT merged_into FROM listings WHERE id=?", (original,)).fetchone()[0] == fresh
+
+    assert dupreview.save_manual_decision(conn, pid, "diff", 7, seen_verdict="repeat")["ok"]
+    saved = conn.execute("SELECT status,user_id,keep_id FROM dup_pairs WHERE id=?", (pid,)).fetchone()
+    assert tuple(saved) == ("diff", 7, None)
+    assert conn.execute("SELECT SUM(is_active) FROM listings").fetchone()[0] == 2
+    assert dupreview.save_manual_decision(conn, pid, "repeat", 9, keep_id=fresh)["stale"]
+
+
+def test_admin_choice_survives_changed_hint_without_recording_feedback_for_it(conn):
+    a, b = listing(conn), listing(conn, "+79000000002")
+    pid = pair(conn, a, b)
+    cards = [dupreview._card(conn, lid) for lid in (a, b)]
+    ai = {"verdict": "market", "signature": dupreview._ai_signature(cards)}
+    conn.execute("UPDATE dup_pairs SET ai=? WHERE id=?", (json.dumps(ai), pid))
+    conn.commit()
+
+    result = dupreview.save_manual_decision(conn, pid, "diff", 7, ai_feedback="rejected", seen_verdict="repeat")
+
+    assert result == {"ok": True, "status": "diff"}
+    action = conn.execute("SELECT decision,snapshot FROM dup_review_actions WHERE pair_id=?", (pid,)).fetchone()
+    assert action["decision"] == "diff"
+    snapshot = json.loads(action["snapshot"])
+    assert snapshot["seen_verdict"] is None
+    assert "feedback" not in snapshot
+
+
+def test_deepseek_hint_leaves_reopened_pair_for_admin(conn, monkeypatch):
+    monkeypatch.setattr(config, "DEEPSEEK_API_KEY", "test")
+    monkeypatch.setattr(llm, "ask_json", lambda *args, **kwargs: {"object": "different", "confidence": 0.98})
+    a, b = listing(conn), listing(conn, "+79000000002")
+    pid = pair(conn, a, b, status="diff")
+    assert dupreview.decide(conn, pid, "reopen", user_id=7)["ok"]
+    conn.commit()
+
+    answer = dupreview.review_queue_hint(conn, pid)
+
+    assert answer["ai"]["verdict"] == "diff"
+    assert not answer.get("applied")
+    assert tuple(conn.execute("SELECT status,user_id FROM dup_pairs WHERE id=?", (pid,)).fetchone()) == ("open", 7)
+
+
 def test_confirmed_links_group_three_offers_without_a_third_decision(conn):
     for existing_peer in (False, True):
         a, b, c = [listing(conn, f"+7900000000{i}") for i in range(1, 4)]

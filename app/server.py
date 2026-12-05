@@ -3444,10 +3444,8 @@ def api_admin_dups(request: Request, body: dict | None = None):
             feedback = b.get("ai_feedback")
             if feedback not in (None, "accepted", "rejected"):
                 return _err("Неизвестная оценка подсказки.")
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                res = dupreview.decide(conn, pid, verdict, user["id"], keep_id=keep_id,
-                                       lesson=note, ai_feedback=feedback, seen_verdict=b.get("seen_verdict"))
+            res = dupreview.save_manual_decision(conn, pid, verdict, user["id"], keep_id,
+                                                lesson=note, ai_feedback=feedback, seen_verdict=b.get("seen_verdict"))
             if not res["ok"]:
                 return JSONResponse(res, status_code=409 if res.get("stale") else 400)
             _bump_cache()

@@ -292,18 +292,19 @@
       result = await call("/api/admin/dups", { id: p.id, ai: true });
     }
     aiInFlight.delete(p.id);
-    if (current() && result.data.applied) {
+    if (!current() || busy) return;
+    if (result.data.applied) {
       corrections.delete(p.id);
       explanationDrafts.delete(p.id);
       answerDrafts.delete(p.id);
       toast(result.data.price_updated ? `Цена обновлена. Оставлена карточка № ${result.data.keep_id}.`
         : "DeepSeek применил решение автоматически.");
-      if (!busy && !loading) return load();
+      if (!loading) return load();
       return;
     }
-    if (current() && result.data.stale) {
+    if (result.data.stale) {
       toast(result.data.error || "Пара уже изменилась.");
-      if (!busy && !loading) return load();
+      if (!loading) return load();
       return;
     }
     if (result.data.answers) p.answers = result.data.answers;
