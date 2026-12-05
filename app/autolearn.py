@@ -18,7 +18,7 @@ import sqlite3
 import time
 from collections import Counter, defaultdict
 
-from . import districtmap, geo, geocode, learning, osmaddr, placehints
+from . import db, districtmap, geo, geocode, learning, osmaddr, placehints
 from .textnorm import words
 
 log = logging.getLogger(__name__)
@@ -225,10 +225,9 @@ def fill_points(conn: sqlite3.Connection, known: Known | None = None) -> int:
     n = 0
     for r in conn.execute("""SELECT * FROM listings WHERE is_active = 1
                              AND geo_status IN ('pending', 'none', 'skip', 'approx')""").fetchall():
+        db.flush(conn)
         hit = known.point(r)
         if hit and (r["lat"], r["lon"]) != hit[:2]:
-            if n and n % 200 == 0:
-                conn.commit()   # 17.11: не держать базу занятой весь проход
             if not geocode.store_automatic_point(conn, r, hit):
                 continue
             # 16.11: угол / ориентир / ваше объяснение, а района нет — район по нарисованному контуру под точкой
@@ -342,29 +341,52 @@ def candidates(conn: sqlite3.Connection, row, votes=None) -> list[tuple[str, str
 
 
 def fill_districts(conn: sqlite3.Connection) -> dict:
-    """Объекты без района: ставим район, если источники согласны. Спорные — остаются админу."""
+    """Согласованные источники заполняют район. Противоречия видны администратору."""
+    db.flush(conn)
     votes = _votes(conn)
+    eligible = """is_active=1 AND district IS NULL AND settlement IS NULL
+                  AND admin_fixed=0 AND source!='own'"""
+    old_conflicts = dict(conn.execute("SELECT id, place_conflict FROM listings WHERE place_conflict LIKE 'votes:%'"))
+    rows = conn.execute(f"SELECT * FROM listings WHERE {eligible}").fetchall()
+    sources = {"map": "по вашей карте", "vote-house": "по объявлениям этого дома", "vote-cx": "по объявлениям этого ЖК"}
     done = disputed = 0
-    conn.execute("UPDATE listings SET place_conflict = NULL WHERE place_conflict LIKE 'votes:%'")
-    for r in conn.execute("""SELECT * FROM listings WHERE is_active = 1 AND district IS NULL AND settlement IS NULL
-                             AND admin_fixed = 0 AND source != 'own'""").fetchall():
-        cands = candidates(conn, r, votes)
-        if not cands:
-            # 16.11: других источников нет — район по чату, где почти всё из одного района (слабая подсказка)
-            ch = placehints.chat_district(conn, r["id"])
-            if ch:
-                _set_district(conn, r, ch, "chat")
-                done += 1
-            continue
-        if len({d for d, _ in cands}) > 1:
+    for row in rows:
+        lid = row["id"]
+        old = old_conflicts.pop(lid, None)
+        options = candidates(conn, row, votes)
+        name = source = None
+        conflict = old
+        if not options:
+            name = placehints.chat_district(conn, lid)
+            source = "chat"
+            conflict = None
+        elif len({name for name, _ in options}) > 1:
             disputed += 1
-            why = {"map": "по вашей карте", "vote-house": "по объявлениям этого дома", "vote-cx": "по объявлениям этого ЖК"}
-            conn.execute("UPDATE listings SET place_conflict = ? WHERE id = ?",
-                         ("votes:" + "; ".join(f"{why[s]} — «{d}»" for d, s in cands), r["id"]))
+            conflict = "votes:" + "; ".join(f"{sources[src]} — «{area}»" for area, src in options)
+        else:
+            name, source = options[0]
+            conflict = None
+
+        if name is None and (conflict == old or conflict == row["place_conflict"]):
             continue
-        _set_district(conn, r, cands[0][0], cands[0][1])
-        done += 1
-    conn.commit()
+
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT * FROM listings WHERE id=?", (lid,)).fetchone()
+            if current != row:
+                continue
+            if name:
+                _set_district(conn, current, name, source)
+                done += 1
+            if conflict is not None or old is not None:
+                conn.execute("UPDATE listings SET place_conflict=? WHERE id=?", (conflict, lid))
+
+    # Снимаем старые отметки с карточек, которые больше не участвуют в голосовании.
+    # Сверяем сохранённую отметку и текущее состояние карточки.
+    for lid, old in old_conflicts.items():
+        with conn:
+            conn.execute(f"""UPDATE listings SET place_conflict=NULL
+                WHERE id=? AND place_conflict IS ? AND COALESCE(({eligible}),0)=0""", (lid, old))
     return {"districts": done, "disputed": disputed}
 
 
@@ -677,12 +699,16 @@ def maybe_recheck(conn: sqlite3.Connection) -> dict | None:
 
 
 # ─── один проход (из worker) ─────────────────────────────────────────────
-def run(conn: sqlite3.Connection) -> dict:
+# Обход всего каталога отделён от геокодирования новых объявлений.
+_next_catalog_fill = 0.0
+
+
+def run(conn: sqlite3.Connection, *, periodic=False) -> dict:
+    global _next_catalog_fill
     t = time.time()
-    known = Known(conn)
     out = {}
     if conn.execute("SELECT value FROM state WHERE key = 'autolearn_v1'").fetchone() is None:
-        out["recheck"] = recheck_geocoder(conn, known)   # один раз: старые ответы геокодера — на проверку
+        out["recheck"] = recheck_geocoder(conn)   # один раз: старые ответы геокодера — на проверку
         conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('autolearn_v1', '1')")
         conn.commit()
     ver = conn.execute("SELECT value FROM state WHERE key = 'osm_addr_ts'").fetchone()
@@ -692,8 +718,11 @@ def run(conn: sqlite3.Connection) -> dict:
         out["streets"] = fix_streets(conn)
         conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('osm_street_fix', ?)", (want,))
         conn.commit()
-    out["points"] = fill_points(conn, known)
-    out.update(fill_districts(conn))
+    if not periodic or time.monotonic() >= _next_catalog_fill or out:
+        out["points"] = fill_points(conn)
+        out.update(fill_districts(conn))
+        if periodic:
+            _next_catalog_fill = time.monotonic() + 300
     rc = maybe_recheck(conn)   # все объекты — по справочнику адресов и вашим районам (раз в час и после правок карты)
     if rc:
         out["recheck_all"] = {k: v for k, v in rc.items() if k != "ts"}

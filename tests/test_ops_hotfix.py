@@ -3,7 +3,7 @@ import io
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from app import admin_digest, config, db, dupreview, offers, wappi
+from app import admin_digest, autolearn, config, db, dupreview, offers, wappi
 
 
 def test_wappi_reads_gzip_and_plain_responses(monkeypatch):
@@ -83,3 +83,22 @@ def test_admin_email_uses_two_slots_and_retries_without_losing_events(tmp_path, 
     assert "19:00" in deliveries[-1][1]
     assert "База занята" not in deliveries[-1][2]
     assert len(deliveries) == 3
+
+
+def test_district_scan_leaves_identical_conflicts_in_place(conn, add, monkeypatch):
+    report = add("Студия 25 м², ЖК Мозаика. 3,9 млн руб. 89187770000")
+    listing = report["results"][0]["listing_id"]
+    conn.execute("UPDATE listings SET district=NULL WHERE id=?", (listing,))
+    conn.commit()
+
+    def conflicting(connection, row, votes):
+        assert not connection.in_transaction
+        return [("Катюша", "map"), ("ФМР", "vote-cx")]
+
+    monkeypatch.setattr(autolearn, "candidates", conflicting)
+    assert autolearn.fill_districts(conn)["disputed"] == 1
+    flags = conn.execute("SELECT place_conflict FROM listings WHERE id=?", (listing,)).fetchone()
+    assert flags[0].startswith("votes:")
+    changes = conn.total_changes
+    assert autolearn.fill_districts(conn)["disputed"] == 1
+    assert conn.total_changes == changes

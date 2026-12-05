@@ -92,7 +92,7 @@ def tick(conn) -> dict:
     from . import aiplace, placehints
     if placehints.maybe_refresh(conn):   # 16.11: ориентиры OSM (ТЦ, рынки, парки, школы…) — раз в месяц
         stats["osm_places"] = True
-    learned = autolearn.run(conn)   # точки и районы из уже известного (фид, ЖК, контуры районов, соседние объявления)
+    learned = autolearn.run(conn, periodic=True)
     lap("самообучение")
     ai = aiplace.run(conn)   # 16.11: нейросеть выбирает место из списков (только объявления без района; один раз каждое)
     if ai:
