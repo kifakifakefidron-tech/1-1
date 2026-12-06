@@ -48,7 +48,22 @@ def _origin_point(conn, origin, address):
     return point, approx
 
 
-def _unique_matches(ranked, origin_id, property_ids, live_groups=None):
+def _accepted_peers(conn, origin_id, property_id):
+    """Связи, которые админ или авторазбор уже применили для этого объекта."""
+    return {row[0] for row in conn.execute(f"""WITH family(id) AS (
+        SELECT ? UNION SELECT listing_id FROM property_members WHERE property_id=?
+    )
+    SELECT CASE WHEN p.a IN family THEN p.b ELSE p.a END
+    FROM dup_pairs p JOIN listings a ON a.id=p.a JOIN listings b ON b.id=p.b
+    WHERE (p.a IN family OR p.b IN family) AND p.status IN {offers.LINK_TYPES}
+      AND (p.user_id>0 OR CASE WHEN json_valid(p.ai) THEN
+            json_extract(p.ai,'$.applied') IS 1 AND json_extract(p.ai,'$.trusted') IS 1 END)
+      AND (p.user_id>0 OR NOT (a.source='feed' AND b.source='feed'
+          AND COALESCE(a.ext_id LIKE 'feed:%',0) AND COALESCE(b.ext_id LIKE 'feed:%',0)
+          AND a.ext_id!=b.ext_id))""", (origin_id, property_id))}
+
+
+def _unique_matches(ranked, excluded_ids, property_ids, live_groups=None):
     def key(lid):
         if live_groups is not None:
             group = live_groups.get(lid)
@@ -56,7 +71,7 @@ def _unique_matches(ranked, origin_id, property_ids, live_groups=None):
         pid = property_ids.get(lid)
         return ("property", pid) if pid is not None else ("listing", lid)
 
-    seen = {key(origin_id)}
+    seen = {key(lid) for lid in excluded_ids}
     selected = []
     for match in ranked:
         identity = key(match.row["id"])
@@ -131,11 +146,13 @@ def for_listing(conn: sqlite3.Connection, listing_id: int, hide_user: int | None
     ranked.sort(key=lambda m: (not m.same_house, m.km, m.difference, -m.row["last_seen"], m.row["id"]))
 
     lid = origin["id"]
-    property_ids = properties.ids_for(conn, [lid, *(m.row["id"] for m in ranked)])
-    selected = _unique_matches(ranked, lid, property_ids)
+    pid = properties.ids_for(conn, [lid]).get(lid)
+    excluded = {lid} | _accepted_peers(conn, lid, pid)
+    property_ids = properties.ids_for(conn, [*excluded, *(m.row["id"] for m in ranked)])
+    selected = _unique_matches(ranked, excluded, property_ids)
     ids = [lid, *(m.row["id"] for m in selected)]
     if _new_group_decision(conn, ids):
-        selected = _unique_matches(ranked, lid, property_ids, offers.groups(conn))
+        selected = _unique_matches(ranked, excluded, property_ids, offers.groups(conn))
 
     # Учитываем фид после отбора по близости, сохраняя порядок остальных.
     first_strely = next((i for i, m in enumerate(selected) if offers.is_site(m.row)), None)

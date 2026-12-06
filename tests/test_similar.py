@@ -76,3 +76,17 @@ def test_similar_uses_known_house_point_and_marks_distance_from_complex(conn):
     results = similar.for_listing(conn, origin)
     assert [r["id"] for r in results] == [in_house, nearby]
     assert results[1]["approximate"] and results[1]["distance_m"] > 500
+
+
+def test_similar_excludes_an_applied_pair_even_when_groups_are_separate(conn):
+    origin = _listing(conn, floor=3)
+    confirmed = _listing(conn, floor=4)
+    tentative = _listing(conn, house="32")
+    conn.execute("""INSERT INTO dup_pairs(a,b,kind,status,user_id,ai,created_at,decided_at)
+        VALUES (?,?,'offer_review','market',0,'{"applied":true,"trusted":true}',?,?)""",
+        (origin, confirmed, NOW, NOW))
+    conn.commit()
+    properties.refresh(conn, now=NOW + 1, force=True)
+    identities = properties.ids_for(conn, [origin, confirmed])
+    assert identities[origin] != identities[confirmed]
+    assert [item["id"] for item in similar.for_listing(conn, origin)] == [tentative]
