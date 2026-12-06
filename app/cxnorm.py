@@ -121,12 +121,18 @@ def canonical(conn: sqlite3.Connection, name: str | None) -> str | None:
     k = _key(name)
     if not k:
         return name
-    best, best_n = None, -1
-    for r in conn.execute("""SELECT complex, COUNT(*) AS n FROM listings WHERE complex IS NOT NULL AND complex != ''
-                             GROUP BY complex"""):   # несколько сотен ЖК — сравниваем ключи в Python (lower() в SQLite не знает кириллицу)
-        if r["n"] > best_n and _key(r["complex"]) == k:
-            best, best_n = r["complex"], r["n"]
-    return best or name
+    return canonical_names(conn).get(k, name)
+
+
+def canonical_names(conn: sqlite3.Connection) -> dict[str, str]:
+    """Принятые названия ЖК одним запросом, в том числе для пакетного импорта."""
+    names = {}
+    for row in conn.execute("""SELECT complex, COUNT(*) AS n FROM listings
+                               WHERE complex IS NOT NULL AND complex != ''
+                               GROUP BY complex ORDER BY n DESC, complex"""):
+        if key := _key(row["complex"]):
+            names.setdefault(key, row["complex"])
+    return names
 
 
 def _rekey(conn: sqlite3.Connection) -> int:

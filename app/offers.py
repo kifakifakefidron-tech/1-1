@@ -317,6 +317,11 @@ def is_site(row) -> bool:
     return row["source"] == "feed" and (row["ext_id"] or "").startswith("feed:")
 
 
+def distinct_site_entries(a, b) -> bool:
+    """Отдельные позиции сайта партнёра объединяются только по решению администратора."""
+    return is_site(a) and is_site(b) and a["ext_id"] != b["ext_id"]
+
+
 def agent_key(row):
     from . import applet
     slava, artem = applet.numbers()
@@ -591,6 +596,8 @@ def _build_groups(conn: sqlite3.Connection):
             continue
         across = [(min(i, j), max(i, j)) for i in left for j in right]
         if any(pair in manual_blocks for pair in across):
+            continue
+        if any(pair not in manual_links and distinct_site_entries(rows[pair[0]], rows[pair[1]]) for pair in across):
             continue
         if (a, b) in trusted_links:
             allowed = all(pair in manual_links or not group_conflict(rows[pair[0]], rows[pair[1]]) for pair in across)

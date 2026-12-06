@@ -89,7 +89,8 @@ GEOCODER = os.getenv("GEOCODER", "nominatim")
 
 # Фид объектов СТРЕЛ (YML с сайта на Тильде); пусто — не загружать
 FEED_URL = os.getenv("FEED_URL", "https://arrowsrealty.ru/tstore/yml/a950e007bd575604e7517f13082cfeba.yml").strip()
-FEED_HOURS = int(os.getenv("FEED_HOURS", "6"))
+# FEED_HOURS остаётся для развёртываний со старой настройкой.
+FEED_MINUTES = int(os.getenv("FEED_MINUTES") or 60 * int(os.getenv("FEED_HOURS") or "0") or 15)
 # Телефон партнёра для объектов фида (виден только подписчикам, как телефоны агентов)
 FEED_PHONE = os.getenv("FEED_PHONE", "+79618571772").strip()
 # «Яблоня»: прямой CSV-экспорт листа с разделом «Все объекты». Все три номера — из настроек сервера.

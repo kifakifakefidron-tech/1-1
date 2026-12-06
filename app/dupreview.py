@@ -378,7 +378,8 @@ def _merge_repeat(conn, pid, keep, drop, user_id):
     from . import repeat_refs
     if _excluded_family_join(conn, [keep["id"]], [drop["id"]], repeat=True, only_manual=True):
         return {"ok": False, "error": "У версий есть ручное решение оставить их раздельно."}
-    if not user_id and (offers.group_conflict(keep, drop) or _different_owners(keep, drop)):
+    if not user_id and (offers.distinct_site_entries(keep, drop) or offers.group_conflict(keep, drop)
+                        or _different_owners(keep, drop)):
         return {"ok": False, "error": "Версии содержат разные признаки объекта или разных владельцев."}
     try:
         added = _merge_photos(keep, drop)
@@ -2580,6 +2581,8 @@ def _trusted_join_reason(conn, cards, verdict) -> str | None:
     if verdict not in offers.LINK_STATUSES:
         return None
     a, b = cards
+    if offers.distinct_site_entries(a, b):
+        return "На сайте партнёра опубликованы две отдельные карточки."
     if offers.group_conflict(a, b):
         return "Адрес, номер квартиры или другие явные характеристики противоречат совпадению."
     ids = (a["id"], b["id"])

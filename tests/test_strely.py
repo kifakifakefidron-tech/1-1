@@ -149,3 +149,70 @@ def test_price_history_and_hot_filter(conn, add):
     # акт 14.10, С6: одно слово «срочно» не делает объект «горячим» — нужно ещё и дешевле рынка
     add("СРОЧНО! 1-к квартира 38 м², 2/5 эт., ул. Ставропольская 10. 4 млн. 89184445566")
     assert hot["total"] == s.search(conn, s.Query(hot=True), int(_t.time()), False)["total"]
+
+
+def test_reused_article_does_not_inherit_a_merged_card(conn):
+    feed.sync(conn, FEED, NOW)
+    other = FEED.replace(b'id="111"', b'id="222"').replace(b">658<", b">659<")
+    both = FEED.replace(b"</offers>", other.split(b"<offers>")[1].split(b"</offers>")[0] + b"</offers>")
+    feed.sync(conn, both, NOW + 1)
+    ids = dict(conn.execute("SELECT ext_id,id FROM listings"))
+    conn.execute("UPDATE listings SET is_active=0, hidden_reason='dup_repeat', merged_into=? WHERE id=?",
+                 (ids["feed:222"], ids["feed:111"]))
+    new_listing = FEED.replace(b'id="111"', b'id="333"').replace(b"60", b"47").replace(b"13/22", b"17/22")
+    result = feed.sync(conn, new_listing, NOW + 2)
+
+    assert result["added"] == 1
+    assert tuple(conn.execute("SELECT is_active,merged_into FROM listings WHERE id=?", (ids["feed:111"],)).fetchone()) == (
+        0, ids["feed:222"])
+    assert tuple(conn.execute("SELECT area,floor,is_active FROM listings WHERE ext_id='feed:333'").fetchone()) == (47, 17, 1)
+
+
+def test_published_catalog_reconciles_stale_yml_and_preserves_manual_merge(conn, monkeypatch):
+    from app import config, db, dupreview, offers, tilda_catalog
+
+    def product(uid, sku, price, floor):
+        return {"uid": uid, "sku": sku, "price": price, "brand": "♟Е2 КВ♟",
+                "descr": f"ЖК Достояние<br>60м2, Этаж: {floor}/22", "url": f"/tproduct/{uid}"}
+
+    products = {str(uid): product(uid, str(uid), "6000.00", 13) for uid in (222, 333, 444, 555)}
+    xml = FEED.replace(b"</offers>", b"".join(
+        FEED.split(b"<offers>")[1].split(b"</offers>")[0].replace(b'id="111"', f'id="{uid}"'.encode())
+        .replace(b">658<", f">{uid}<".encode()) for uid in (222, 333, 444, 555)) + b"</offers>")
+    feed.sync(conn, xml, NOW)
+    ids = dict(conn.execute("SELECT ext_id,id FROM listings"))
+    for kept, dropped, user in [(222, 333, 0), (444, 555, 42)]:
+        a, b = ids[f"feed:{kept}"], ids[f"feed:{dropped}"]
+        pid = conn.execute("INSERT INTO dup_pairs(a,b,kind,created_at) VALUES (?,?,'offer_peer',?)",
+                           (min(a, b), max(a, b), NOW)).lastrowid
+        assert dupreview.decide(conn, pid, "repeat", 42, a)["ok"]
+        conn.execute("UPDATE dup_pairs SET user_id=? WHERE id=?", (user, pid))
+    monkeypatch.setattr(config, "FEED_URL", tilda_catalog.SITE + "feed.yml")
+    monkeypatch.setattr(tilda_catalog, "published_products", lambda: {
+        **products, "666": product(666, "666", "6850.00", 15)})
+    monkeypatch.setattr(tilda_catalog, "get", lambda *a: xml)
+
+    first = feed.sync(conn, now=NOW + 1)
+    assert (first["site_only"], first["yml_only"], first["restored"], first["added"], first["hidden"]) == (1, 1, 1, 1, 1)
+    active = dict(conn.execute("SELECT ext_id,price FROM listings WHERE is_active=1"))
+    assert active == {"feed:222": 6_000_000, "feed:333": 6_000_000, "feed:444": 6_000_000, "feed:666": 6_850_000}
+    assert tuple(conn.execute("SELECT status,kind FROM dup_pairs WHERE drop_id IS NULL").fetchone()) == ("split", "feed_catalog")
+    assert not offers.groups(conn)
+    assert feed.sync(conn, now=NOW + 901)["unchanged"]
+    assert db.get_state(conn, "feed_synced") == str(NOW + 901)
+
+
+def test_incomplete_published_catalog_does_not_archive_existing_cards(conn, monkeypatch):
+    import json
+
+    from app import config, db, tilda_catalog
+
+    feed.sync(conn, FEED, NOW)
+    monkeypatch.setattr(config, "FEED_URL", tilda_catalog.SITE + "feed.yml")
+    monkeypatch.setattr(feed.time, "time", lambda: NOW + 1200)
+    monkeypatch.setattr(tilda_catalog, "get", lambda *a: json.dumps(
+        {"total": 2, "partuid": tilda_catalog._PART, "products": [{"uid": "222"}], "nextslice": None}
+    ).encode())
+    assert feed.maybe_sync(conn) == {"error": "ValueError"}
+    assert db.get_state(conn, "feed_synced") == str(NOW)
+    assert tuple(conn.execute("SELECT ext_id,is_active FROM listings").fetchone()) == ("feed:111", 1)

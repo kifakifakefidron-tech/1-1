@@ -1,9 +1,4 @@
-"""Объекты СТРЕЛ из фида сайта arrowsrealty.ru (Тильда, YML): с фото, описанием и ссылкой.
-
-Фид забирается раз в FEED_HOURS часов (worker). Объект, которого больше нет в фиде,
-скрывается. Объекты фида не склеиваются с объявлениями из чатов и не устаревают
-сами — их актуальность определяет сайт СТРЕЛ.
-"""
+"""Импорт объектов «Стрелы» со сверкой с опубликованным каталогом."""
 from __future__ import annotations
 
 import hashlib
@@ -13,15 +8,20 @@ import logging
 import re
 import sqlite3
 import time
-import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
+from urllib.parse import urlsplit
 
-from . import config, db, geo, geocode, learning, offers as offer_groups, parser, rules
+from . import config, cxnorm, db, geo, geocode, learning, offers as offer_groups, parser, rules, tilda_catalog
 from .ingest import _price_m2, _reindex, make_search_text, make_title
 from .rules import rooms_mask
 
 log = logging.getLogger(__name__)
+_SNAPSHOT = "strely_catalog_snapshot"
+_FEED_ROWS = "source='feed' AND ext_id LIKE 'feed:%'"
+_FIELDS = ("type", "deal", "rooms", "area", "land", "floor", "floors", "price", "price_m2", "district",
+           "complex", "settlement", "street", "house", "title", "description", "fragment", "search_text",
+           "photos", "url", "lat", "lon", "geo_status", "room_kind", "rooms_mask", "article", "ext_id", "is_active")
 
 # «♟Е2 КВ♟» → (тип, комнаты, планировка)
 _VENDOR = [
@@ -120,134 +120,209 @@ def check_snapshot(conn, prefix: str, incoming: set[str], now: int) -> dict | No
     return {k: v for k, v in status.items() if k != "fingerprint"}
 
 
+def _yml_offers(content: bytes) -> list[ET.Element]:
+    return ET.fromstring(content).findall("./shop/offers/offer")
+
+
+def _live_offers() -> tuple[list[ET.Element], bool, dict]:
+    if urlsplit(config.FEED_URL).hostname not in tilda_catalog.HOSTS:
+        return _yml_offers(tilda_catalog.get(config.FEED_URL)), False, {}
+    products = tilda_catalog.published_products()
+    yml = []
+    stats = {"catalog": len(products)}
+    try:
+        yml = _yml_offers(tilda_catalog.get(config.FEED_URL))
+    except (OSError, ET.ParseError, ValueError) as error:
+        stats["yml_error"] = type(error).__name__
+        log.warning("YML «Стрелы» недоступен, используем опубликованный каталог: %s", type(error).__name__)
+    ids = {element.get("id") for element in yml}
+    stats.update(yml=len(yml), site_only=len(products.keys() - ids), yml_only=len(ids - products.keys()))
+    return tilda_catalog.reconcile(products, yml), True, stats
+
+
+def _fingerprint(elements: list[ET.Element]) -> str:
+    digest = hashlib.sha256()
+    for element in sorted(elements, key=lambda item: item.get("id") or ""):
+        digest.update(ET.tostring(element, encoding="utf-8"))
+    return digest.hexdigest()
+
+
+def _active_ids(conn: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in conn.execute(f"SELECT ext_id FROM listings WHERE {_FEED_ROWS} AND is_active=1 ORDER BY ext_id")]
+
+
+def _same_article(old, new) -> bool:
+    if offer_groups.identity_conflict(old, new, allow_partial=True):
+        return False
+    street_a, house_a, _ = offer_groups.review_address(old)
+    street_b, house_b, _ = offer_groups.review_address(new)
+    area_matches = offer_groups.review_area_close(old["area"], new["area"]) is True
+    return (bool(old["fragment"] and old["fragment"] == new["fragment"])
+            or bool(street_a and street_a == street_b and house_a and house_a == house_b
+                    and (area_matches or (old["land"] and old["land"] == new["land"])))
+            or (area_matches and old["floor"] is not None and old["floor"] == new["floor"]
+                and bool(geo.complex_key(old["complex"]))
+                and geo.complex_key(old["complex"]) == geo.complex_key(new["complex"])))
+
+
+def _restore_published(conn: sqlite3.Connection, seen: set[str], now: int) -> int:
+    """Восстановить отдельные публикации, скрытые старой обратимой автосклейкой."""
+    from . import dupreview
+
+    rows = conn.execute("""SELECT p.*, a.ext_id AS kept_key, b.ext_id AS dropped_key
+        FROM dup_pairs p JOIN listings a ON a.id=p.keep_id JOIN listings b ON b.id=p.drop_id
+        WHERE p.status='repeat' AND COALESCE(p.user_id,0)=0 AND json_valid(p.undo)
+          AND a.source='feed' AND b.source='feed' AND a.is_active=1
+          AND b.is_active=0 AND b.hidden_reason=? AND b.merged_into=a.id
+          AND NOT EXISTS (SELECT 1 FROM banned WHERE kind='feed' AND key IN (a.ext_id,b.ext_id))
+        ORDER BY json_array_length(p.undo,'$.previous') DESC, p.decided_at DESC, p.id DESC""",
+                        (offer_groups.MERGED_REPEAT,)).fetchall()
+    restored = 0
+    for pair in rows:
+        if pair["kept_key"] not in seen or pair["dropped_key"] not in seen:
+            continue
+        undo = json.loads(pair["undo"])
+        if not isinstance(undo, dict) or not {"photos", "events"} <= undo.keys():
+            continue
+        if error := dupreview._reopen_repeat(conn, pair):
+            log.warning("Не удалось восстановить автосклейку каталога %d: %s", pair["id"], error["error"])
+            continue
+        conn.execute("""UPDATE dup_pairs SET status='split', kind='feed_catalog', decided_at=?,
+                        returned_decision_at=NULL, keep_id=NULL, drop_id=NULL, undo=NULL, ai=NULL, why=?
+                        WHERE id=?""",
+                     (now, json.dumps(["Обе карточки опубликованы в каталоге «Стрелы»"], ensure_ascii=False), pair["id"]))
+        restored += 1
+    return restored
+
+
+def _save_offer(conn: sqlite3.Connection, item: dict, row, now: int) -> str | None:
+    if row is not None:
+        if row["price_fixed"] and item["price"] == row["price_wrong"]:
+            item["price"] = row["price"]
+        if row["deal_fixed"]:
+            item["deal"] = row["deal"]
+            item["title"] = make_title(item)
+        if row["geo_status"] == "manual" or (not item["lat"] and row["lat"] is not None
+                and row["geo_status"] in ("learned", "ok", "approx")):
+            item.update(lat=row["lat"], lon=row["lon"], geo_status=row["geo_status"])
+    item.update(search_text=make_search_text(item), price_m2=_price_m2(item["price"], item["area"]),
+                rooms_mask=rooms_mask(item["room_kind"], item["rooms"]), is_active=1,
+                photos=json.dumps(item["photos"], ensure_ascii=False))
+    values = tuple(item[k] for k in _FIELDS)
+    if row is None:
+        lid = conn.execute(f"""INSERT INTO listings ({', '.join(_FIELDS)}, phones, first_seen, last_seen, seen_count, source)
+            VALUES ({','.join('?' for _ in _FIELDS)},'[]',?,?,1,'feed')""", (*values, now, now)).lastrowid
+    else:
+        lid = row["id"]
+        if values == tuple(row[k] for k in _FIELDS):
+            return None
+        last_seen = now if item["price"] != row["price"] else row["last_seen"]
+        conn.execute(f"UPDATE listings SET {', '.join(k + '=?' for k in _FIELDS)}, last_seen=? WHERE id=?",
+                     (*values, last_seen, lid))
+    if row is None or item["search_text"] != row["search_text"]:
+        _reindex(conn, lid, item["search_text"])
+    return "added" if row is None else "updated"
+
+
 def sync(conn: sqlite3.Connection, xml_bytes: bytes | None = None, now: int | None = None) -> dict:
-    """Загрузить фид и обновить объекты СТРЕЛ. Возвращает счётчики."""
-    now = int(now or time.time())
-    if xml_bytes is None:
-        req = urllib.request.Request(config.FEED_URL, headers={"User-Agent": "1plus1-search/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            xml_bytes = resp.read()
-    root = ET.fromstring(xml_bytes)
-    offers = root.findall("./shop/offers/offer")
-    seen: set[str] = set()
-    added = updated = 0
+    """Получить полный снимок источника, затем применить его в одной транзакции."""
+    now = int(time.time()) if now is None else now
+    db.flush(conn)
+    elements, verified, source_stats = _live_offers() if xml_bytes is None else (_yml_offers(xml_bytes), False, {})
+    seen = {f"feed:{uid}" for element in elements if (uid := element.get("id"))}
+    result = {"offers": len(elements), **source_stats, "added": 0, "updated": 0, "hidden": 0}
+    if issue := check_snapshot(conn, "feed:", seen, now):
+        log.warning("Импорт «Стрелы» отложен: %s, %d из %d", issue["reason"], issue["incoming"], issue["previous"])
+        return {**result, "deferred": issue}
+    signature = _fingerprint(elements) if verified else None
+    state = json.loads(db.get_state(conn, _SNAPSHOT) or "{}") if verified else {}
+    if (verified and state.get("fingerprint") == signature and now - state.get("applied", 0) < 6 * 3600
+            and state.get("active") == _active_ids(conn)):
+        db.set_state(conn, "feed_synced", str(now))
+        return {**result, "unchanged": True}
+
     from .ingest import banned_photos
-    skip = set(placeholder_pictures(offers)) | banned_photos(conn)   # заглушки и фото, которые админ удалил
-    parsed = [d for offer in offers if (d := parse_offer(offer, skip))]
-    articles = Counter(d["article"] for d in parsed if d["article"])
-    ids = {d["ext_id"] for d in parsed}
-    if issue := check_snapshot(conn, "feed:", ids, now):
-        log.warning("Снимок YML отложен: %s, %d из %d", issue["reason"], issue["incoming"], issue["previous"])
-        return {"offers": len(offers), "added": 0, "updated": 0, "hidden": 0, "deferred": issue}
-    columns = "id, ext_id, price, lat, lon, geo_status, deal, deal_fixed, hidden_reason, price_fixed, price_wrong, photos"
-    transferred = offer_groups.transferred_photos(conn)
+    skip = placeholder_pictures(elements) | banned_photos(conn)
+    parsed = [d for element in elements if element.get("id") and (d := parse_offer(element, skip))]
+    names = cxnorm.canonical_names(conn) if any(d.get("complex") for d in parsed) else {}
     for d in parsed:
-        seen.add(d["ext_id"])
-        if conn.execute("SELECT 1 FROM banned WHERE kind = 'feed' AND key = ?", (d["ext_id"],)).fetchone():
-            continue
-        if d.get("complex"):   # «Акварели-2» — то же написание ЖК, что уже в базе
-            from . import cxnorm
-            d["complex"] = cxnorm.canonical(conn, d["complex"])
-        learning.apply(conn, d)   # правки админа по ЖК/району действуют и на объекты партнёра
-        d["search_text"] = make_search_text(d)
-        row = conn.execute(f"SELECT {columns} FROM listings WHERE ext_id = ?",
-                           (d["ext_id"],)).fetchone()
-        if row is None and articles[d["article"]] == 1:
-            same_article = conn.execute(f"""SELECT {columns} FROM listings WHERE source='feed'
-                                           AND ext_id LIKE 'feed:%' AND article = ? LIMIT 2""", (d["article"],)).fetchall()
-            if len(same_article) == 1 and same_article[0]["ext_id"] not in ids:
-                row = same_article[0]
-                if row["hidden_reason"] in ("admin", "phone") or conn.execute(
-                    "SELECT 1 FROM banned WHERE kind='feed' AND key=?", (row["ext_id"],)
-                ).fetchone():
-                    continue
-        if row and row["price_fixed"] and d["price"] == row["price_wrong"]:
-            d["price"] = row["price"]
-        if row and row["hidden_reason"] == offer_groups.MERGED_REPEAT:
-            continue
-        if row and (extra := transferred.get(row["id"])):
-            d["photos"] = list(dict.fromkeys(d["photos"] + [url for url in offer_groups._tokens(row["photos"]) if url in extra]))
-        if row and row["deal_fixed"]:   # админ сам перенёс в аренду/продажу — фид не перебивает
-            d["deal"] = row["deal"]
-            d["title"] = make_title(d)
-            d["search_text"] = make_search_text(d)
-        # точка из фида — отметка 'feed': её не перезаписывают ни геокодер, ни правки ЖК/района
-        geo_st = "feed" if d["lat"] else "pending"
-        if row and not d["lat"] and row["lat"] is not None and row["geo_status"] in ("learned", "ok", "approx"):
-            # в фиде координат нет («Загружается»), а точку уже нашли или выучили — оставляем её
-            d["lat"], d["lon"], geo_st = row["lat"], row["lon"], row["geo_status"]
-        vals = (d["type"], d["deal"], d["rooms"], d["area"], d["land"], d["floor"], d["floors"], d["price"],
-                _price_m2(d["price"], d["area"]), d["district"], d["complex"], d["settlement"], d["street"],
-                d["house"], d["title"], d["description"], d["fragment"], d["search_text"],
-                json.dumps(d["photos"], ensure_ascii=False), d["url"], d["lat"], d["lon"],
-                geo_st, d["room_kind"], rooms_mask(d["room_kind"], d["rooms"]), d["article"])
-        if row:
-            lid = row["id"]
-            conn.execute(
-                """UPDATE listings SET type=?, deal=?, rooms=?, area=?, land=?, floor=?, floors=?, price=?, price_m2=?,
-                       district=?, complex=?, settlement=?, street=?, house=?, title=?, description=?, fragment=?,
-                       search_text=?, photos=?, url=?,
-                       lat=CASE WHEN geo_status = 'manual' THEN lat ELSE ? END,
-                       lon=CASE WHEN geo_status = 'manual' THEN lon ELSE ? END,
-                       geo_status=CASE WHEN geo_status = 'manual' THEN 'manual' ELSE ? END, room_kind=?, rooms_mask=?,
-                       article=?, ext_id=?, is_active=1,
-                       last_seen=CASE WHEN price_changed THEN ? ELSE last_seen END
-                   WHERE id=?""".replace("price_changed", "1" if row["price"] != d["price"] else "0"),
-                vals + (d["ext_id"], now, lid))
-            updated += 1
-        else:
-            cur = conn.execute(
-                """INSERT INTO listings (type, deal, rooms, area, land, floor, floors, price, price_m2, district,
-                       complex, settlement, street, house, title, description, fragment, search_text, photos, url,
-                       lat, lon, geo_status, room_kind, rooms_mask, article, phones, first_seen, last_seen,
-                       seen_count, is_active, source, ext_id)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',?,?,1,1,'feed',?)""",
-                vals + (now, now, d["ext_id"]))
-            lid = cur.lastrowid
-            added += 1
-        _reindex(conn, lid, d["search_text"])
-    # Телефон партнёра — как у любого агента: виден только с подпиской
-    if config.FEED_PHONE:
-        conn.execute("UPDATE listings SET phones = ? WHERE source = 'feed' AND ext_id LIKE 'feed:%'", (json.dumps([config.FEED_PHONE]),))
-    # Нет в фиде — продано/снято: скрываем
-    gone = 0
-    for r in conn.execute("SELECT id, ext_id FROM listings WHERE source='feed' AND ext_id LIKE 'feed:%' AND is_active=1").fetchall():
-        if r["ext_id"] not in seen:
-            conn.execute("UPDATE listings SET is_active=0 WHERE id=?", (r["id"],))
-            gone += 1
-    # Уникальный артикул и контакт партнёра подтверждают связь. Записи и их история сохраняются.
-    linked = 0
-    if config.FEED_PHONE:
-        linked = conn.execute("""INSERT OR IGNORE INTO dup_pairs(a,b,kind,status,created_at)
-            SELECT MIN(l.id,f.id), MAX(l.id,f.id), 'feed_article', 'market', ?
-            FROM listings l JOIN listings f ON f.article=l.article AND f.deal=l.deal
-            WHERE l.source='chat' AND l.is_active=1 AND l.phones=?
-              AND f.source='feed' AND f.ext_id LIKE 'feed:%' AND f.is_active=1
-              AND f.article IN (SELECT article FROM listings WHERE source='feed' AND ext_id LIKE 'feed:%'
-                                AND is_active=1 GROUP BY article HAVING COUNT(*)=1)""",
-                              (now, json.dumps([config.FEED_PHONE]))).rowcount
-    conn.execute("DELETE FROM state WHERE key='feed_snapshot_guard:feed:'")
-    conn.commit()
-    db.set_state(conn, "feed_synced", str(now))
-    return {"offers": len(offers), "added": added, "updated": updated, "hidden": gone, "chat_offers_linked": linked}
+        d["complex"] = names.get(geo.complex_key(d["complex"]), d["complex"])
+        learning.apply(conn, d)
+        d["geo_status"] = "feed" if d["lat"] else "pending"
+    articles = Counter(d["article"] for d in parsed if d["article"])
+    if len(parsed) != len(elements):
+        result["skipped"] = len(elements) - len(parsed)
+        log.warning("Импорт «Стрелы»: не распознаны %d из %d опубликованных карточек", result["skipped"], len(elements))
+
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if verified:
+            result["restored"] = _restore_published(conn, {d["ext_id"] for d in parsed}, now)
+        existing = {r["ext_id"]: r for r in conn.execute(f"SELECT * FROM listings WHERE {_FEED_ROWS}")}
+        by_article = {}
+        for row in existing.values():
+            by_article.setdefault(row["article"], []).append(row)
+        banned = {r[0] for r in conn.execute("SELECT key FROM banned WHERE kind='feed'")}
+        transferred = offer_groups.transferred_photos(conn)
+        for d in parsed:
+            if d["ext_id"] in banned:
+                continue
+            row = existing.get(d["ext_id"])
+            if row is None and articles[d["article"]] == 1:
+                previous = by_article.get(d["article"], ())
+                if len(previous) == 1 and previous[0]["ext_id"] not in seen and _same_article(previous[0], d):
+                    row = previous[0]
+            if row is not None and (row["ext_id"] in banned or row["hidden_reason"] in
+                                    ("admin", "phone", offer_groups.MERGED_REPEAT)):
+                continue
+            if row is not None and (extra := transferred.get(row["id"])):
+                d["photos"] = list(dict.fromkeys(d["photos"] + [u for u in offer_groups._tokens(row["photos"]) if u in extra]))
+            if changed := _save_offer(conn, d, row, now):
+                result[changed] += 1
+
+        result["hidden"] = conn.execute(f"""UPDATE listings SET is_active=0
+            WHERE {_FEED_ROWS} AND is_active=1 AND ext_id NOT IN (SELECT value FROM json_each(?))""",
+            (json.dumps(sorted(seen)),)).rowcount
+        result["chat_offers_linked"] = 0
+        if config.FEED_PHONE:
+            phones = json.dumps([config.FEED_PHONE])
+            conn.execute(f"UPDATE listings SET phones=? WHERE {_FEED_ROWS} AND phones IS NOT ?", (phones, phones))
+            result["chat_offers_linked"] = conn.execute("""INSERT OR IGNORE INTO dup_pairs(a,b,kind,status,created_at)
+                SELECT MIN(l.id,f.id), MAX(l.id,f.id), 'feed_article', 'market', ?
+                FROM listings l JOIN listings f ON f.article=l.article AND f.deal=l.deal
+                WHERE l.source='chat' AND l.is_active=1 AND l.phones=?
+                  AND f.source='feed' AND f.ext_id LIKE 'feed:%' AND f.is_active=1
+                  AND f.article IN (SELECT article FROM listings WHERE source='feed' AND ext_id LIKE 'feed:%'
+                                    AND is_active=1 GROUP BY article HAVING COUNT(*)=1)""", (now, phones)).rowcount
+        conn.execute("DELETE FROM state WHERE key='feed_snapshot_guard:feed:'")
+        changed = any(result.get(k) for k in ("added", "updated", "hidden", "restored", "chat_offers_linked"))
+        values = [("feed_synced", str(now))]
+        if verified:
+            snapshot = {"fingerprint": signature, "applied": now, "active": _active_ids(conn)}
+            values.append((_SNAPSHOT, json.dumps(snapshot, separators=(",", ":"))))
+        if changed:
+            values.append(("cache_ver", str(time.time())))
+        conn.executemany("""INSERT INTO state(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                         values)
+    return result
 
 
 def maybe_sync(conn: sqlite3.Connection) -> dict | None:
-    """Раз в FEED_HOURS часов (вызывается из worker)."""
+    """Сверить каталог по расписанию. После ошибки повторить через две минуты."""
     if not config.FEED_URL:
         return None
-    last = int(db.get_state(conn, "feed_synced") or 0)
-    if not db.get_state(conn, "feed_geo_v2"):   # один раз после обновления: вернуть точки из фида (отметка 'feed')
-        db.set_state(conn, "feed_geo_v2", "1")
-        last = 0
-    if time.time() - last < config.FEED_HOURS * 3600:
-        return None
     now = int(time.time())
-    if now - int(db.get_state(conn, "feed_attempt_at") or 0) < 1800:
+    last = int(db.get_state(conn, "feed_synced") or 0)
+    initialized = urlsplit(config.FEED_URL).hostname not in tilda_catalog.HOSTS or db.get_state(conn, _SNAPSHOT)
+    if initialized and now - last < max(1, config.FEED_MINUTES) * 60:
+        return None
+    attempt = int(db.get_state(conn, "feed_attempt_at") or 0)
+    if now - attempt < 120:
         return None
     db.set_state(conn, "feed_attempt_at", str(now))
     try:
-        return sync(conn)
-    except Exception as e:  # noqa: BLE001 — сбой фида не должен останавливать разбор чатов
-        log.exception("Фид СТРЕЛ не загрузился")
-        return {"error": str(e)}
+        return sync(conn, now=now)
+    except Exception as error:  # сбой партнёра не должен останавливать приём новых сообщений
+        conn.rollback()
+        log.exception("Импорт «Стрелы» не прошёл")
+        return {"error": type(error).__name__}
