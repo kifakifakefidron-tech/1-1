@@ -143,10 +143,6 @@ def tick(conn) -> dict:
                          every_s=6 * 86400)
     except Exception:  # noqa: BLE001
         log.exception("напоминание о ставках не отправилось")
-    synced = feed.maybe_sync(conn)
-    if synced:
-        stats["feed"] = synced
-    lap("фид")
     if not db.get_state(conn, "deposit_v1"):   # один раз (акт 14.10): «под задатком» — с сайта сразу
         db.set_state(conn, "deposit_v1", str(ingest.hide_deposits(conn)))
     from . import pricefix
@@ -371,6 +367,11 @@ def _scan_offer_candidates(conn) -> bool:
     return bool(result)
 
 
+def _sync_partner_feed(conn) -> None:
+    if result := feed.maybe_sync(conn):
+        log.info("Сверка каталога «Стрелы»: %s", result)
+
+
 def _pipeline_loop(stop, task, interval: float, *args, busy_delay: float | None = None):
     conn = None
     try:
@@ -448,6 +449,9 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             log.exception("исправление базы не удалось")
     stop = threading.Event()
+    if config.FEED_URL:
+        threading.Thread(target=_pipeline_loop, args=(stop, _sync_partner_feed, 30),
+                         name="strely-feed", daemon=True).start()
     if admin_digest.enabled():
         threading.Thread(target=admin_digest.run, args=(stop,), name="admin-digest", daemon=True).start()
     if config.WAPPI_ENABLED:
