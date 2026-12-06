@@ -163,6 +163,8 @@
   }
   const fieldHTML = (name, label, value, attrs = "", hint = "") =>
     `<label class="my-f"><span>${esc(label)}</span><input name="${name}" value="${esc(value ?? "")}" ${attrs}>${hint ? `<small>${hint}</small>` : ""}</label>`;
+  const driveField = (name, label) => fieldHTML(name, label, o[name],
+    'type="url" maxlength="500" placeholder="https://…" aria-describedby="myDriveHint"');
   function renderEdit() {
     const t = o.type || "flat", deal = o.deal || "sale";
     main.innerHTML = `
@@ -215,12 +217,16 @@
               <p class="my-hint" id="myHotHint" role="status"></p>` : ""}
           </section>
           <section class="my-sec"><h3><b>${own ? 5 : 2}</b>Описание</h3>
-            <textarea name="description" rows="7" maxlength="3000" placeholder="Что важно: ремонт, мебель, документы, ипотека, обременения… Номер телефона писать не нужно — коллеги увидят ваш подтверждённый номер.">${esc(o.description || "")}</textarea>
+            <textarea name="description" rows="7" maxlength="3000" placeholder="Что важно: ремонт, мебель, документы, ипотека, обременения… Номер телефона писать не нужно — коллеги увидят ваш подтверждённый номер.">${esc(o.description_text ?? o.description ?? "")}</textarea>
+            ${own ? `<div class="my-hint" data-drive-preview aria-live="polite" hidden></div>
+              <p class="my-hint" id="myDriveHint">${ListingDrive.help} Ссылки добавятся к описанию.</p>` : ""}
             <div class="my-ai-row"><p class="my-hint"><span id="myLen">0</span> из 3000</p>
               <button type="button" class="my-ai" id="myAi">${ic("sparkle")}Написать красиво</button></div>
             <div class="my-ai-box" id="myAiBox" hidden></div>
           </section>
-          <section class="my-sec"><h3><b>${own ? 6 : 3}</b>Фото</h3>${photosHTML()}</section>
+          <section class="my-sec"><h3><b>${own ? 6 : 3}</b>Фото</h3>${photosHTML()}
+            ${own ? driveField("photo_drive_url", "Ссылка на фото") : ""}
+          </section>
           ${own ? "" : `<section class="my-sec"><h3><b>4</b>Где</h3>
             <p class="my-hint">Сервис неверно понял адрес или район? Поправьте — объект сразу будет искаться по-новому,
               а повторы этого поста в чатах вашу правку не перебьют. Правку проверит администратор.</p>
@@ -233,7 +239,10 @@
             ${geoHTML()}</section>`}
           <section class="my-sec"><h3><b>${own ? 7 : 5}</b>Видео</h3>
             <div class="my-video-controls" id="myVideoControls">${videoControlsHTML()}</div>
-            ${fieldHTML("kinescope_url", "Ссылка Kinescope", o.kinescope_url, 'type="url" maxlength="500" placeholder="https://kinescope.io/…"')}
+            ${own ? driveField("video_drive_url", "Ссылка на видео")
+              : fieldHTML("kinescope_url", "Ссылка Kinescope", o.kinescope_url, 'type="url" maxlength="500" placeholder="https://kinescope.io/…"')}
+            ${own && o.kinescope_url ? `<label class="my-hot-option" data-legacy-kinescope>
+              <input type="checkbox" name="kinescope_url" value="">Удалить видео Kinescope</label>` : ""}
           </section>
           <p class="err" id="myErr" hidden></p>
         </form>
@@ -556,7 +565,8 @@
     const has = (k) => String(v[k] || "").trim();
     const checks = own ? [
       [!!price, "Цена"], [has("district") || has("complex") || has("street"), "Район, ЖК или улица"],
-      [has("area"), "Площадь"], [!!pt, "Точка на карте"], [desc.trim().length > 40, "Описание (хотя бы пара предложений)"], [(o.photos || []).length > 0, "Фото"],
+      [has("area"), "Площадь"], [!!pt, "Точка на карте"], [desc.trim().length > 40, "Описание (хотя бы пара предложений)"],
+      [(o.photos || []).length > 0 || Boolean(ListingDrive.normalize(v.photo_drive_url)), "Фото"],
     ] : [[!!price, "Цена"], [desc.trim().length > 40, "Описание"], [(o.photos || []).length > 0, "Фото"]];
     $("myCheck").innerHTML = checks.map(([ok, t]) => `<li class="${ok ? "ok" : ""}">${ic(ok ? "check-circle" : "x-circle")}${t}</li>`).join("");
     if (own) checkHot(v, price);
@@ -566,7 +576,10 @@
   }
   function bindEdit() {
     const f = $("myForm");
-    if (own) showFor(f.type.value);
+    if (own) {
+      showFor(f.type.value);
+      ListingDrive.bind(f);
+    }
     if (window.Combo && f.district) {   // 16.11: и у объявлений из чатов — район и ЖК из подсказок
       const onPick = () => { updateAddressPoint(); updatePreview(); };
       Combo(f.district, { options: () => (meta.districts || []).map((d) => ({ value: d })), onPick });
@@ -737,7 +750,14 @@
         openEdit(r.data.id, pendingVideo);
       } else {
         o = data.items.find((x) => x.id === o.id) || o;
-        $("myForm").elements.kinescope_url.value = o.kinescope_url || "";
+        const form = $("myForm");
+        if (own) {
+          form.elements.description.value = o.description_text ?? o.description ?? "";
+          form.elements.photo_drive_url.value = o.photo_drive_url || "";
+          form.elements.video_drive_url.value = o.video_drive_url || "";
+          if (!o.kinescope_url) form.querySelector("[data-legacy-kinescope]")?.remove();
+          ListingDrive.refresh(form);
+        } else form.elements.kinescope_url.value = o.kinescope_url || "";
         restorePoint();
         updateAddressPoint();
         updatePreview();

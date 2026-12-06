@@ -59,13 +59,20 @@ def test_my_object_video_lifecycle(env, monkeypatch):
                  (owner["id"], phone, int(time.time())))
     conn.commit()
     direct = "https://kinescope.io/8d3936d9-3703-4b93-994e-6210ac9922ed?t=5"
-    params = {"type": "flat", "deal": "sale", "price": "6,5", "district": "ФМР", "kinescope_url": direct}
+    params = {"type": "flat", "deal": "sale", "price": "6,5", "district": "ФМР"}
+    assert c.post("/api/agent/listings", json={**params, "kinescope_url": direct}).status_code == 400
     res = c.post("/api/agent/listings", json=params)
     assert res.status_code == 200, res.text
     lid = res.json()["id"]
     endpoint = f"/api/agent/listings/{lid}"
     detail = f"/api/listings/{lid}"
-    assert c.get(detail).json()["kinescope_url"] == direct.replace(".io/", ".io/embed/").split("?")[0]
+    assert c.post(endpoint, json={"kinescope_url": direct}).status_code == 400
+
+    # Уже опубликованное видео должно открываться и удаляться после обновления.
+    embed = direct.replace(".io/", ".io/embed/").split("?")[0]
+    conn.execute("UPDATE listings SET kinescope_url=? WHERE id=?", (embed, lid))
+    conn.commit()
+    assert c.get(detail).json()["kinescope_url"] == embed
 
     mp4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12
     assert c.post(endpoint + "/video", content=JPEG).status_code == 415
@@ -116,6 +123,64 @@ def test_my_object_video_lifecycle(env, monkeypatch):
     assert item["kinescope_url"] is None and item["video_url"] is None
     public = c.get(collection_path).json()["items"][0]
     assert not public["kinescope_url"] and not public["video_url"]
+
+
+def test_own_drive_links_are_published_in_description_and_editable(env):
+    c, conn, _ = env
+    owner = _login(c, conn)
+    conn.execute("INSERT INTO agent_phones (user_id, phone, verified_at) VALUES (?,?,?)",
+                 (owner["id"], "79181112233", int(time.time())))
+    conn.commit()
+    photo = "https://drive.google.com/file/d/12345678909876/view?resourcekey=0-resource"
+    video = "https://disk.yandex.ru/i/video123"
+    data = {"type": "flat", "price": "6,5", "district": "ФМР", "description": "Свежий ремонт.",
+            "photo_drive_url": photo + "&usp=sharing", "video_drive_url": video}
+    created = c.post("/api/agent/listings", json=data)
+    assert created.status_code == 200, created.text
+    lid = created.json()["id"]
+    endpoint = f"/api/agent/listings/{lid}"
+    item = next(row for row in c.get("/api/agent").json()["items"] if row["id"] == lid)
+    expected = f"Свежий ремонт.\n\nФото на диске — {photo}\nВидео на диске — {video}"
+    assert item["description"] == expected
+    assert item["description_text"] == "Свежий ремонт."
+    assert item["photo_drive_url"] == photo and item["video_drive_url"] == video
+    assert conn.execute("SELECT description FROM listings WHERE id=?", (lid,)).fetchone()[0] == expected
+
+    with TestClient(server.app) as guest:
+        public = guest.get(f"/api/listings/{lid}").json()
+        assert public["description"].endswith(f"Фото на диске — {photo}\nВидео на диске — {video}")
+
+    folder = "https://drive.google.com/drive/folders/folder123"
+    assert c.post(endpoint, json={"description": expected, "photo_drive_url": folder, "video_drive_url": ""}).status_code == 200
+    assert c.post(endpoint, json={"price": "6,4"}).status_code == 200
+    detail = c.get(f"/api/listings/{lid}").json()
+    assert detail["description"] == f"Свежий ремонт.\n\nФото на диске — {folder}"
+    assert detail["photo_drive_url"] == folder and not detail.get("video_drive_url")
+    assert c.post(endpoint, json={"photo_drive_url": ""}).status_code == 200
+    assert c.get(f"/api/listings/{lid}").json()["description"] == "Свежий ремонт."
+
+
+@pytest.mark.parametrize("bad_link", [
+    {"photo_drive_url": "https://t.me/example"},
+    {"video_drive_url": "https://drive.google.com.example.com/file/d/video123/view"},
+    {"video_drive_url": "https://disk.yandex.ru/client/disk"},
+    {"description": "Фото и контакты в t.me/example"},
+    {"description": "Напишите через tg://resolve?domain=example"},
+])
+def test_own_listing_rejects_other_links_on_create_and_edit(env, bad_link):
+    c, conn, _ = env
+    owner = _login(c, conn)
+    conn.execute("INSERT INTO agent_phones (user_id, phone, verified_at) VALUES (?,?,?)",
+                 (owner["id"], "79181112233", int(time.time())))
+    conn.commit()
+    base = {"type": "flat", "price": "6,5", "district": "ФМР", "description": "Свежий ремонт."}
+    assert c.post("/api/agent/listings", json={**base, **bad_link}).status_code == 400
+    valid = c.post("/api/agent/listings", json=base)
+    assert valid.status_code == 200, valid.text
+    lid = valid.json()["id"]
+    assert c.post(f"/api/agent/listings/{lid}", json={"price": "6,4", **bad_link}).status_code == 400
+    row = conn.execute("SELECT price,description FROM listings WHERE id=?", (lid,)).fetchone()
+    assert tuple(row) == (6_500_000, "Свежий ремонт.")
 
 
 def test_verify_phone_by_code_from_own_number(env):

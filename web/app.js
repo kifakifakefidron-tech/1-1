@@ -1467,7 +1467,7 @@
           <button type="button" class="dv-number" data-copy-object-number="${esc(objectNumber)}"
             title="Скопировать номер для поиска">${esc(objectNumber)}${ic("copy")}</button>
         </div>
-          ${o.description ? `<div class="dv-desc"><p>${esc(o.description)}</p></div>`
+          ${o.description ? `<div class="dv-desc">${ListingDrive.descriptionHTML(o, esc)}</div>`
             : `<p class="dv-desc-none">Описание — у агента: в объявлении только параметры и цена.</p>`}</section>
         ${o.video_url || o.kinescope_url ? `<section class="dv-sec dv-videos" data-no-swipe>
           <p class="dv-sec-h">Видео</p>

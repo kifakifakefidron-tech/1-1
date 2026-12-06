@@ -11,7 +11,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field, replace
 
-from . import config, geo, phonegroups
+from . import config, geo, listing_media, phonegroups
 from .branding import partner_text
 from .rules import TYPE_LABELS
 from .textnorm import norm, words
@@ -615,11 +615,18 @@ def row_to_item(r: sqlite3.Row, with_contacts: bool) -> dict:
     if "ext_id" in r.keys() and (r["ext_id"] or "").startswith("appletv:"):
         d["appletv"] = True
     from .parser import guard_phones, public_text
-    d["description"] = guard_phones(d["description"])   # номеров в описании не отдаём никому — они в контакте
+    description = d["description"]
+    drive_links = {}
+    if d["source"] == "own":
+        description, drive_links = listing_media.split_description(description)
+    description = guard_phones(description)   # номера отдаём только в контактах
     if not with_contacts:   # списки и все без доступа: без имён агентов, комиссии и «номеров с опечатками» (152-ФЗ)
-        d["description"] = public_text(d["description"])
+        description = public_text(description)
     else:
-        d["description"] = partner_text(d["description"])
+        description = partner_text(description)
+    d["description"] = listing_media.format_description(description, drive_links) if drive_links else description
+    if drive_links:
+        d.update(drive_links, description_text=description)
     keys = r.keys()
     d["catalog_migrated"] = bool(r["catalog_migrated"]) if "catalog_migrated" in keys else False
     d["price_doubt"] = bool(r["price_doubt"]) if "price_doubt" in keys else False

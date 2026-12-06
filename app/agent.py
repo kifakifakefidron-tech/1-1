@@ -22,7 +22,7 @@ import time
 from contextlib import ExitStack, suppress
 from pathlib import Path
 
-from . import accounts, config, geo, listing_video, notices, offers, rules
+from . import accounts, config, geo, listing_media, listing_video, notices, offers, rules
 from .search import NEWEST_FIRST
 
 DAY = 86400
@@ -321,11 +321,34 @@ def _clean_price(v, deal: str | None = "sale") -> int | None:
     return n if n and 5_000 <= n <= 3_000_000_000 else None
 
 
+def _own_description(row, data):
+    text, links = listing_media.split_description(row["description"])
+    if "description" in data:
+        submitted, in_text = listing_media.split_description(str(data["description"] or "").strip())
+        if submitted != text:
+            text = listing_media.normalize_description_links(submitted[:3000])
+            if rules.extract_phones(text):
+                text = rules.remove_phones(text)
+        links.update(in_text)
+    for field in listing_media.FIELDS:
+        if field in data:
+            links[field] = listing_media.drive_url(data[field])
+    return listing_media.format_description(text, links) or None
+
+
 def _listing_changes(conn, row, data):
-    fields = OWN_FIELDS if row["source"] == "own" else EDIT_FIELDS
+    own = row["source"] == "own"
+    fields = OWN_FIELDS if own else EDIT_FIELDS
     changes: dict = {}
+    if own and ("description" in data or data.keys() & listing_media.FIELDS.keys()):
+        try:
+            description = _own_description(row, data)
+        except ValueError:
+            return {}, listing_media.LINK_ERROR
+        if description != row["description"]:
+            changes["description"] = description
     for k in fields:
-        if k not in data or k == "status":
+        if k not in data or k == "status" or (own and k == "description"):
             continue
         v = data[k]
         if k == "price":
@@ -355,7 +378,9 @@ def _listing_changes(conn, row, data):
             try:
                 v = listing_video.kinescope_url(str(v) if v is not None else "")
             except ValueError as exc:
-                return {}, str(exc)
+                return {}, listing_media.LINK_ERROR if own else str(exc)
+            if own and v and v != row[k]:
+                return {}, listing_media.LINK_ERROR
         elif k == "district":
             v = str(v).strip()[:80]
             if v and row["source"] != "own" and not geo.canonical_district(v):
@@ -454,10 +479,10 @@ def edit_listing(conn: sqlite3.Connection, user: sqlite3.Row, listing_id: int, d
         sets = ", ".join(f"{k} = ?" for k in updates)
         saved = conn.execute(f"""UPDATE listings SET {sets}, title = ?, search_text = ?, price_m2 = ?, owner_user_id = ?,
                            owner_edited_at = ? WHERE id = ? AND price IS ? AND deal IS ? AND is_active = ?
-                           AND owner_edited_at IS ? AND owner_user_id IS ?""",
+                           AND owner_edited_at IS ? AND owner_user_id IS ? AND description IS ?""",
                         [*updates.values(), merged["title"], merged["search_text"], _price_m2(merged["price"], merged["area"]),
                          user["id"], now, listing_id, row["price"], row["deal"], row["is_active"],
-                         row["owner_edited_at"], row["owner_user_id"]])
+                         row["owner_edited_at"], row["owner_user_id"], row["description"]])
         if not saved.rowcount:
             conn.rollback()
             return False, "Карточка уже обновилась. Обновите страницу и повторите правку."

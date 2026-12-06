@@ -166,7 +166,13 @@
         ${full}
         ${field("price", "Цена — для продажи в млн (например 6,5), для аренды в ₽/мес", priceValue(o), 'inputmode="decimal" required')}
         <label class="agent-field"><span>Описание</span><textarea name="description" rows="6" maxlength="3000"
-          placeholder="Номер телефона писать не нужно — покупатели увидят ваш подтверждённый номер">${esc(o.description || "")}</textarea></label>
+          placeholder="Номер телефона писать не нужно — покупатели увидят ваш подтверждённый номер">${esc(o.description_text ?? o.description ?? "")}</textarea></label>
+        ${own ? `<div class="note" data-drive-preview aria-live="polite" hidden></div>
+          <p class="note" id="agentDriveHint">${ListingDrive.help} Ссылки добавятся к описанию.</p>
+          <div class="agent-grid">
+            ${field("photo_drive_url", "Ссылка на фото", o.photo_drive_url, 'type="url" maxlength="500" placeholder="https://…" aria-describedby="agentDriveHint"')}
+            ${field("video_drive_url", "Ссылка на видео", o.video_drive_url, 'type="url" maxlength="500" placeholder="https://…" aria-describedby="agentDriveHint"')}
+          </div>` : ""}
         <p class="err" id="agentErr" hidden></p>
         <div class="dlg-actions">
           <button type="button" class="ghost" data-agent-back>← Назад</button>
@@ -174,6 +180,7 @@
         </div>
       </form>
       ${photos}`;
+    if (own) ListingDrive.bind($("agentForm"));
     dlg.scrollTop = 0;
   }
 
