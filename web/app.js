@@ -1494,6 +1494,8 @@
         </div>
         <p class="dv-foot">${o.appletv ? `Обновлено ${esc(fmtAgo(o.last_seen))}`
           : `Появилось на 1+1: ${esc(fmtAgo(o.first_seen))} · последний раз присылали: ${esc(fmtAgo(o.last_seen))}`}</p>
+        ${!gone && !o.loading && !o.price_doubt && o.price > 0 && (o.type === "land" ? o.land : o.area) > 0
+          ? `<section class="dv-similar" data-no-swipe></section>` : ""}
         ${brandLine("поиск объектов Краснодара из риелторских чатов")}
       </div>
       ${bar}`;
@@ -2415,7 +2417,7 @@
       else if (button?.dataset.offerId && Number(button.dataset.offerId) !== openedId) openDetail(Number(button.dataset.offerId));
     });
     dialog.addEventListener("keydown", (event) => {
-      if (event.target.closest("dialog") !== dialog || event.target.closest("input, textarea, select, [contenteditable], .dv-gal-wrap, .leaflet-container")) return;
+      if (event.target.closest("dialog") !== dialog || event.target.closest("input, textarea, select, [contenteditable], .dv-gal-wrap, .dv-similar, .leaflet-container")) return;
       const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
       if (step && stepOffer(step)) event.preventDefault();
     });
@@ -2437,11 +2439,106 @@
     dialog.addEventListener("touchcancel", () => { start = null; });
   }
 
+  let similarIntersection = null, similarResize = null;
+
+  function clearDetailSimilar() {
+    similarIntersection?.disconnect();
+    similarResize?.disconnect();
+    similarIntersection = similarResize = null;
+  }
+
+  function similarCardHTML(item) {
+    const address = [item.settlement, item.street && [item.street, item.house].filter(Boolean).join(", ")].filter(Boolean).join(" · ")
+      || (item.complex ? `ЖК ${item.complex}` : item.district || "");
+    const distance = item.distance_m < 10 ? "Рядом"
+      : `${item.approximate ? "≈ " : ""}${item.distance_m < 1000 ? `${num(item.distance_m)} м` : `${num(item.distance_m / 1000, 1)} км`}`;
+    const label = item.same_house ? "В этом доме" : distance;
+    const photo = item.photo
+      ? `<img src="${esc(item.preview || thumb(item.photo))}" data-full="${esc(item.photo)}" loading="lazy" decoding="async" alt="">`
+      : ic("home");
+    return `<li><button type="button" class="dv-similar-card" data-similar-id="${esc(item.id)}">
+      <span class="dv-similar-image" aria-hidden="true">${photo}</span>
+      <span class="dv-similar-info">
+        <strong>${esc(fmtPrice(item.price, item.deal))}</strong>
+        <span>${esc(item.title)}</span>
+        ${address ? `<span class="dv-similar-address">${esc(address)}</span>` : ""}
+        <span class="dv-similar-label">${esc(label)}${item.strely ? " · Стрелы" : ""}</span>
+      </span></button></li>`;
+  }
+
+  function renderDetailSimilar(section, items, restore) {
+    section.setAttribute("aria-labelledby", "dvSimilarTitle");
+    section.innerHTML = `<div class="dv-similar-head"><h2 id="dvSimilarTitle">Похожие объекты</h2>
+      <div class="dv-similar-controls">
+        <button type="button" data-similar-step="-1" aria-label="Предыдущие похожие объекты" aria-controls="dvSimilarRail">${ic("chevron-left")}</button>
+        <button type="button" data-similar-step="1" aria-label="Следующие похожие объекты" aria-controls="dvSimilarRail">${ic("chevron")}</button>
+      </div></div>
+      <ul class="dv-similar-rail" id="dvSimilarRail">${items.map(similarCardHTML).join("")}</ul>`;
+    const rail = section.querySelector(".dv-similar-rail");
+    const controls = section.querySelector(".dv-similar-controls");
+    const [prev, next] = controls.querySelectorAll("button");
+    const update = () => {
+      const end = rail.scrollWidth - rail.clientWidth;
+      controls.hidden = end <= 2;
+      prev.disabled = rail.scrollLeft <= 2;
+      next.disabled = rail.scrollLeft >= end - 2;
+    };
+    const scroll = (direction) => {
+      const first = rail.firstElementChild;
+      if (!first?.nextElementSibling) return;
+      const step = first.nextElementSibling.offsetLeft - first.offsetLeft;
+      rail.scrollBy({ left: direction * step, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+    };
+    rail.addEventListener("scroll", update, { passive: true });
+    if (window.ResizeObserver) {
+      similarResize = new ResizeObserver(update);
+      similarResize.observe(rail);
+    }
+    section.addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (button?.dataset.similarStep) scroll(Number(button.dataset.similarStep));
+      if (button?.dataset.similarId) {
+        const id = Number(button.dataset.similarId);
+        openDetail(id, { push: true, similar: { scroll: rail.scrollLeft, selectedId: id } });
+      }
+    });
+    section.addEventListener("keydown", (event) => {
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+      if (step) { event.preventDefault(); scroll(step); }
+    });
+    if (restore?.similar) {
+      rail.scrollLeft = restore.similar.scroll;
+      $("detail").scrollTop = restore.top;
+      rail.querySelector(`[data-similar-id="${restore.similar.selectedId}"]`)?.focus({ preventScroll: true });
+    }
+    update();
+  }
+
+  function watchDetailSimilar(id, restore) {
+    const section = $("detailBody").querySelector(".dv-similar");
+    if (!section) return;
+    const load = async () => {
+      const result = await call(`/api/listings/${id}/similar`);
+      if (!section.isConnected || !$("detail").open) return;
+      if (result.ok && result.data.items?.length) renderDetailSimilar(section, result.data.items, restore);
+      else section.remove();
+    };
+    if (restore?.similar || !window.IntersectionObserver) { load(); return; }
+    similarIntersection = new IntersectionObserver(([entry], observer) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      load();
+    }, { root: $("detail"), rootMargin: "160px 0px" });
+    similarIntersection.observe(section);
+  }
+
   async function openDetail(id, opts = {}) {
     const dlg = $("detail");
     const body = $("detailBody");
     const request = ++detailRequest;
-    if (opts.push && openedId && dlg.open && openedId !== id) detailStack.push(openedId);
+    if (opts.push && openedId && dlg.open && openedId !== id) {
+      detailStack.push({ id: openedId, top: dlg.scrollTop, similar: opts.similar });
+    }
     if (!dlg.open) detailStack = [];
     if (!dlg.open || opts.fromSearch || !detailGroup?.offers.some((offer) => offer.id === id)) {
       detailGroup = opts.group || null;
@@ -2451,6 +2548,7 @@
     $("detailBack").hidden = !detailStack.length;
     setOpenParam(id);
     clearDetailMap();
+    clearDetailSimilar();
     const pre = known.get(id);
     body.setAttribute("aria-busy", "true");
     if (pre && !compactScreen.matches) {
@@ -2487,7 +2585,8 @@
       body.innerHTML = detailHTML(r.data);
       renderDetailOffers(r.data.deal);
       watchDetailMap(r.data);
-      dlg.scrollTop = top;
+      dlg.scrollTop = opts.restore?.top ?? top;
+      watchDetailSimilar(id, opts.restore);
       const fb = $("detailFav");
       if (!fb.innerHTML) fb.innerHTML = HEART;
       fb.dataset.fav = id;
@@ -3370,10 +3469,11 @@
     $("geoAuto").addEventListener("click", () => saveGeo({ auto: true }));
     $("detailBack").addEventListener("click", () => {
       const prev = detailStack.pop();
-      if (prev) openDetail(prev);
+      if (prev) openDetail(prev.id, { restore: prev });
     });
     detail.addEventListener("close", () => {
       clearDetailMap();
+      clearDetailSimilar();
       $("detailBody").querySelector(".dv-videos")?.remove();
       detailRequest++; detailGroup = matchedOffers = null;
       detailStack = []; openedId = 0; setOpenParam(null); toParent("close");

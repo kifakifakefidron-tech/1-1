@@ -591,6 +591,24 @@ def api_listings(request: Request, body: dict | None = None):
     return _cached(request, compute)
 
 
+def api_similar_listings(request: Request, body: dict | None = None):
+    from . import similar
+
+    guest = _is_guest(request)
+    limit, seconds = GUEST_LIST_RATE if guest else USER_LIST_RATE
+    if _too_often(request, "similar", limit, seconds, who=_ip_key(request) if guest else None):
+        return _err("Слишком много запросов подряд. Попробуйте позже.", 429)
+    lid = int(request.path_params["id"])
+    hider = _hider(request)
+
+    def compute():
+        return {"items": similar.for_listing(db.get(), lid, hider)}
+
+    if hider:
+        return JSONResponse(compute())
+    return _cached(request, compute, ttl=45)
+
+
 def api_recent(request: Request, body: dict | None = None):
     """24.10d: «Недавно смотрели» — вкладка «Избранного» (раньше — блок кабинета). Те же поля, что у карточки ленты."""
     user, err = _need_user(request)
@@ -3631,6 +3649,7 @@ routes = [
     Route("/api/listings", threaded(api_listings)),
     Route("/api/listings/hot-preview", threaded(api_own_hot_preview), methods=["POST"]),
     Route("/api/listings/address-point", threaded(api_address_point)),
+    Route("/api/listings/{id:int}/similar", threaded(api_similar_listings)),
     Route("/api/listings/{id:int}", threaded(api_listing)),
     Route("/api/facets", threaded(api_facets)),
     Route("/api/map", threaded(api_map)),
