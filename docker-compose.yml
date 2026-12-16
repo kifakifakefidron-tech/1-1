@@ -40,6 +40,9 @@ services:
     restart: unless-stopped
     logging: *logging
     env_file: .env
+    environment:
+      # SQLite держит свой кэш страниц в каждом потоке веб-сервера.
+      SQLITE_CACHE_KIB: ${WEB_SQLITE_CACHE_KIB:-8192}
     volumes:
       - ./data:/app/data
       - ./web:/app/web:ro   # те же файлы, что раздаёт Caddy, — страницы и скрипты всегда одной версии

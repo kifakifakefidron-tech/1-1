@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -15,7 +16,6 @@ PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=10000;
 PRAGMA foreign_keys=ON;
 PRAGMA temp_store=MEMORY;
-PRAGMA cache_size=-32000;
 PRAGMA mmap_size=268435456;
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -529,7 +529,6 @@ PRAGMA synchronous=NORMAL;
 PRAGMA busy_timeout=10000;
 PRAGMA foreign_keys=ON;
 PRAGMA temp_store=MEMORY;
-PRAGMA cache_size=-32000;
 PRAGMA mmap_size=268435456;
 """
 
@@ -737,6 +736,7 @@ def _backfill_prices(conn: sqlite3.Connection) -> None:
 
 _ready: set[str] = set()   # базы, для которых в этом процессе уже проверены таблицы и обновления
 _ready_lock = threading.Lock()
+_PAGE_CACHE_KIB = max(1024, int(os.environ.get("SQLITE_CACHE_KIB", "32000")))
 
 
 def connect(path: str | None = None) -> sqlite3.Connection:
@@ -745,6 +745,7 @@ def connect(path: str | None = None) -> sqlite3.Connection:
         Path(p).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(p, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA cache_size=-{_PAGE_CACHE_KIB}")
     from . import buyers, geo, p0fix, phonegroups  # noqa: PLC0415
     conn.create_function("cxkey", 1, geo.complex_key, deterministic=True)
     conn.create_function("pending_price_gap", 4, p0fix.pending_price_gap, deterministic=True)

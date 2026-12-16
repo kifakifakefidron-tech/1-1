@@ -653,7 +653,8 @@ def row_to_item(r: sqlite3.Row, with_contacts: bool) -> dict:
     return d
 
 
-def search(conn: sqlite3.Connection, qr: Query, now: int, with_contacts: bool, *, group_offers: bool = False) -> dict:
+def search(conn: sqlite3.Connection, qr: Query, now: int, with_contacts: bool, *,
+           group_offers: bool = False, read=None) -> dict:
     qr = _by_number(conn, qr)
     size = max(1, min(qr.size, 100))
     page = max(1, qr.page)
@@ -662,7 +663,7 @@ def search(conn: sqlite3.Connection, qr: Query, now: int, with_contacts: bool, *
     if qr.sort == "budget" and qr.budget_near:   # ближе к бюджету клиента
         order = f"l.price IS NULL, ABS(l.price - {int(qr.budget_near)}) ASC, l.id DESC"
     if group_offers or qr.number_ids is not None:
-        result = _grouped_search(conn, qr, order, size, page, now, with_contacts)
+        result = _grouped_search(conn, qr, order, size, page, now, with_contacts, read)
         if qr.number_ids is not None:
             result["number_search"] = True
         return result
@@ -737,12 +738,12 @@ def _recent_offer_ids(candidates, groups, repeated, since: int) -> set[int]:
     return recent
 
 
-def catalog_counts(conn, now: int) -> dict:
+def catalog_counts(conn, now: int, *, read=None) -> dict:
     """Карточки и предложения выдачи без фильтров с учётом первой публикации."""
     from . import offers
-    groups = offers.groups(conn)
-    archived = offers.archived_publications(conn)
-    repeated = offers.repeat_publications(conn)
+    groups = _catalog_read(conn, offers.groups, read)
+    archived = _catalog_read(conn, offers.archived_publications, read)
+    repeated = _catalog_read(conn, offers.repeat_publications, read)
     day = now - 86400
     out = {"new_24h": 0, "new_offers_24h": 0}
     for deal in ("sale", "rent"):
@@ -759,7 +760,11 @@ def catalog_counts(conn, now: int) -> dict:
     return out
 
 
-def _catalog_selection(conn, qr, candidates, groups, now, archived=None):
+def _catalog_read(conn, loader, read):
+    return read(conn, loader) if read is not None else loader(conn)
+
+
+def _catalog_selection(conn, qr, candidates, groups, now, archived=None, *, read=None):
     from . import offers
 
     hidden = offers.hidden_ids(conn, qr.hide_user)
@@ -772,22 +777,22 @@ def _catalog_selection(conn, qr, candidates, groups, now, archived=None):
     matching = {r["id"] for r in candidates}
     if candidates and (qr.since or qr.new_days):
         cutoff = max(qr.since + 1 if qr.since else 0, now - qr.new_days * 86400 if qr.new_days else 0)
-        matching = _recent_offer_ids(candidates, groups, offers.repeat_publications(conn), cutoff)
+        matching = _recent_offer_ids(candidates, groups, _catalog_read(conn, offers.repeat_publications, read), cutoff)
         candidates = [row for row in candidates if row["id"] in matching]
     return _catalog_entries(candidates, groups, archived or {}, hidden, matching), matching
 
 
-def _grouped_search(conn, qr, order, size, page, now, with_contacts):
+def _grouped_search(conn, qr, order, size, page, now, with_contacts, read):
     from . import hooks, offers, properties
 
-    groups = offers.groups(conn) if qr.number_ids else {}
+    groups = _catalog_read(conn, offers.groups, read) if qr.number_ids else {}
     qr = _number_group(qr, groups)
     where, params = _where(qr, now)
     candidates = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {where} ORDER BY {order}", params).fetchall()
     if candidates and qr.number_ids is None:
-        groups = offers.groups(conn)
-    archived = offers.archived_publications(conn) if candidates else {}
-    unique, matching = _catalog_selection(conn, qr, candidates, groups, now, archived)
+        groups = _catalog_read(conn, offers.groups, read)
+    archived = _catalog_read(conn, offers.archived_publications, read) if candidates else {}
+    unique, matching = _catalog_selection(conn, qr, candidates, groups, now, archived, read=read)
     if order == NEWEST_FIRST:
         unique.sort(key=lambda entry: (entry[1][1], -entry[1][0], -entry[1][2]))
     if qr.hl:
@@ -815,12 +820,12 @@ def _grouped_search(conn, qr, order, size, page, now, with_contacts):
             "pages": (len(unique) + size - 1) // size, "items": items}
 
 
-def map_points(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
+def map_points(conn: sqlite3.Connection, qr: Query, now: int, *, read=None) -> dict:
     """Одна метка на квартиру, с ценой среди подходящих предложений."""
     from . import offers
 
     qr = _by_number(conn, qr)
-    index = offers.groups(conn) if qr.number_ids else {}
+    index = _catalog_read(conn, offers.groups, read) if qr.number_ids else {}
     qr = _number_group(qr, index)
     where, params = _where(qr, now)
     rows = conn.execute(f"""SELECT l.id,l.first_seen,l.catalog_migrated,l.lat,l.lon,l.price,l.complex,
@@ -828,8 +833,8 @@ def map_points(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
         params).fetchall()
     by_id = {r["id"]: r for r in rows}
     if rows and qr.number_ids is None:
-        index = offers.groups(conn)
-    entries, matching = _catalog_selection(conn, qr, rows, index, now)
+        index = _catalog_read(conn, offers.groups, read)
+    entries, matching = _catalog_selection(conn, qr, rows, index, now, read=read)
     points, pending, approx = [], 0, 0
     complexes = {}
     for lid, _, visible in entries:
@@ -858,19 +863,19 @@ def map_points(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
             "total": len(entries), "offer_total": _count_offers(entries, matching), "pending": pending, "approx_hidden": approx}
 
 
-def facets(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
+def facets(conn: sqlite3.Connection, qr: Query, now: int, *, read=None) -> dict:
     """Счётчики квартир и предложений в районах и ЖК по фильтрам выдачи."""
     from collections import Counter, defaultdict
     from . import offers
 
     qr = _by_number(conn, qr)
-    index = offers.groups(conn)
+    index = _catalog_read(conn, offers.groups, read)
     qr = _number_group(qr, index)
     base = Query(**{**qr.__dict__, "districts": [], "complexes": []})
     where, params = _where(base, now)
     rows = conn.execute(f"""SELECT l.id,l.first_seen,l.catalog_migrated,l.district,l.extra_districts,l.complex
                             FROM listings l WHERE {where}""", params).fetchall()
-    entries, matching = _catalog_selection(conn, base, rows, index, now)
+    entries, matching = _catalog_selection(conn, base, rows, index, now, read=read)
     by_id = {r["id"]: r for r in rows}
     districts = defaultdict(set)
     complexes = defaultdict(set)
@@ -892,7 +897,7 @@ def facets(conn: sqlite3.Connection, qr: Query, now: int) -> dict:
         hot_q = Query(**{**qr.__dict__, "hot": True})
         hot_where, hot_params = _where(hot_q, now)
         hot_rows = conn.execute(f"SELECT l.id,l.first_seen,l.catalog_migrated FROM listings l WHERE {hot_where}", hot_params).fetchall()
-        hot, hot_matching = _catalog_selection(conn, hot_q, hot_rows, index, now)
+        hot, hot_matching = _catalog_selection(conn, hot_q, hot_rows, index, now, read=read)
     return {"districts": [{"name": key, "n": len(ids), "offer_n": district_offers[key]}
                           for key, ids in sorted(districts.items(), key=lambda x: (-len(x[1]), x[0]))],
             "complexes": [{"name": labels[key].most_common(1)[0][0], "n": len(ids), "offer_n": complex_offers[key]}

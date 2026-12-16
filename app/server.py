@@ -13,7 +13,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -187,19 +187,29 @@ def _price_text(price, deal) -> str:
     return f"{price / 1e6:.2f}".rstrip("0").rstrip(".").replace(".", ",") + " млн ₽"
 
 
-_stats_mem: dict = {"t": 0.0, "v": None}
+_STATS_TTL = 120
+_stats_mem: tuple[str, float, dict] | None = None
+_stats_lock = threading.Lock()
+
+
+def _stats_snapshot() -> dict:
+    global _stats_mem
+    with _stats_lock:
+        revision = db.get_state(db.get(), "cache_ver", "0")
+        hit = _stats_mem
+        if hit and hit[0] == revision and time.monotonic() - hit[1] < _STATS_TTL:
+            return hit[2]
+        value = _stats()
+        _stats_mem = revision, time.monotonic(), value
+        return value
 
 
 def _stats_fast() -> dict:
-    """Цифры первого экрана для страницы с сервера (раз в 2 минуты на процесс, как /api/stats)."""
-    if _stats_mem["v"] is not None and time.time() - _stats_mem["t"] > 120:   # 10.11: старые цифры — сразу, новые — в фоне
-        _in_bg("stats_fast", lambda: _stats_mem.update(v=_stats(), t=time.time()))
-    elif _stats_mem["v"] is None:
-        try:
-            _stats_mem["v"], _stats_mem["t"] = _stats(), time.time()
-        except Exception:  # noqa: BLE001 — база занята: страница уйдёт с прочерками, скрипт докрутит
-            return {}
-    return _stats_mem["v"]
+    """Главная отвечает сразу. HTML и /api/stats используют один расчёт."""
+    hit = _stats_mem
+    if hit is None or time.monotonic() - hit[1] >= _STATS_TTL:
+        _in_bg("stats_fast", _stats_snapshot)
+    return hit[2] if hit else {}
 
 
 def _live() -> dict:
@@ -263,13 +273,15 @@ def _hero_ssr(request: Request, html_text: str) -> str:
     # 26.10 (Артём): первый экран с логотипом и числом объектов — ВСЕГДА (и вошедшим), без крестика; кука hh больше не действует
     s = _stats_fast()
     for k in ("sale_offers", "rent_offers", "new_offers_24h", "requests", "removed"):
-        v = s.get(k)
+        if k not in s:
+            continue
+        v = s[k]
         # 01.11: цифра бывает и ссылкой (<a class="hs-req" …>) — меняем только саму цифру, нули прячем вместе с подписью
         m = re.search(rf'<(div|a)([^>]*)><b data-k="{k}">—</b>', html_text)
         if not m:
             continue
         new = (f'<{m[1]}{m[2]}><b data-k="{k}" data-ssr="1">' + f"{v:,}".replace(",", " ") + "</b>" if v
-               else f'<{m[1]}{m[2]} hidden><b data-k="{k}">0</b>')
+               else f'<{m[1]}{m[2]} hidden><b data-k="{k}" data-ssr="1">0</b>')
         html_text = html_text[:m.start()] + new + html_text[m.end():]
     lv = _live_fast()   # 30.10: «онлайн сейчас» сразу в HTML — ряд цифр не прыгает
     if lv:
@@ -288,7 +300,8 @@ def index(request: Request, body: dict | None = None):
     oid = _num(request.query_params.get("open"), int)
     ref = re.sub(r"[^\w-]", "", request.query_params.get("ref", ""))[:20]
     html_text = (WEB / "index.html").read_text(encoding="utf-8").replace("{{SITE_URL}}", config.SITE_URL)
-    html_text = _hero_ssr(request, html_text)
+    if request.query_params.get("embed") != "1":
+        html_text = _hero_ssr(request, html_text)
     if not oid:
         resp = Response(html_text, media_type="text/html; charset=utf-8", headers=headers)
         if ref and request.cookies.get("ck") == "all":   # «Приведи коллегу» — только с согласием на необязательные cookie
@@ -447,12 +460,55 @@ def api_meta(request: Request, body: dict | None = None):
 
 # Короткий кэш одинаковых запросов (поиск, фильтры, карта одинаковы для всех посетителей):
 # при наплыве людей одни и те же популярные выдачи не считаются заново каждый раз
-_cache: dict[str, tuple[float, bytes]] = {}
+_cache: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+_cache_bytes = 0
 _cache_lock = threading.Lock()
+_CACHE_BYTES = 24 * 1024 * 1024
+_CACHE_ENTRIES = 256
 CACHE_S = 15
+_computing = tuple(threading.Lock() for _ in range(128))
+_catalog_reads = {}
+_catalog_locks = defaultdict(threading.Lock)
 
 
-_computing: dict[str, threading.Lock] = {}
+def _read_catalog(conn, load):
+    """Общие группы и даты публикации для запросов просмотра каталога."""
+    if conn.in_transaction:
+        return load(conn)
+    name = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+    if not name:
+        return load(conn)
+    revision = name, db.get_state(conn, "cache_ver", "0")
+    with _catalog_locks[load]:
+        hit = _catalog_reads.get(load)
+        if hit and hit[0] == revision and time.monotonic() - hit[1] < CACHE_S:
+            return hit[2]
+        value = load(conn)
+        _catalog_reads[load] = revision, time.monotonic(), value
+        return value
+
+
+def _cache_hit(key):
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit:
+            _cache.move_to_end(key)
+        return hit
+
+
+def _cache_put(key, body):
+    if len(body) > _CACHE_BYTES:
+        return
+    global _cache_bytes
+    with _cache_lock:
+        old = _cache.pop(key, None)
+        if old:
+            _cache_bytes -= len(old[1])
+        _cache[key] = time.monotonic(), body
+        _cache_bytes += len(body)
+        while len(_cache) > _CACHE_ENTRIES or _cache_bytes > _CACHE_BYTES:
+            _, (_, removed) = _cache.popitem(last=False)
+            _cache_bytes -= len(removed)
 # 10.11 (Артём: «долго грузит при переходе по вкладкам»): ответ устарел — отдаём прежний СРАЗУ, а свежий считаем в фоне
 # (раньше тот, кто первым приходил после устаревания, ждал расчёта: цифры первого экрана — до 4–5 с, а главная ждала их же).
 # Старше STALE_X × ttl (и после правок админа/агентов — другой cache_ver) — считаем при человеке, как раньше.
@@ -465,7 +521,7 @@ def _in_bg(key: str, fn) -> None:
     """Выполнить fn в фоне один раз на ключ (пока считается — второй раз не ставим)."""
     global _bg
     with _cache_lock:
-        if key in _refreshing:
+        if key in _refreshing or len(_refreshing) >= 8:
             return
         _refreshing.add(key)
         if _bg is None:
@@ -493,35 +549,26 @@ def _json_or_none(v: str | None) -> dict | None:
 
 
 def _cached(request: Request, compute, ttl: int = CACHE_S) -> Response:
-    # cache_ver меняется при правках агентов/админа — второй процесс сайта тоже сразу видит новое
+    # Версия меняется после правок админов и агентов, включая другие процессы сайта.
     key = f"{db.get_state(db.get(), 'cache_ver', '0')}:{request.url.path}?{request.url.query}"
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < ttl:
+    hit = _cache_hit(key)
+    age = time.monotonic() - hit[0] if hit else float("inf")
+    if age < ttl:
         return Response(hit[1], media_type="application/json")
-    if hit and time.time() - hit[0] < min(ttl * STALE_X, STALE_MAX):
-        def refresh(key=key):
-            body = json.dumps(compute(), ensure_ascii=False).encode()
-            with _cache_lock:
-                _cache[key] = (time.time(), body)
-        _in_bg(key, refresh)
-        return Response(hit[1], media_type="application/json")
-    # Один и тот же ответ считаем один раз: пришли сто человек разом — остальные ждут готового (не 100 расчётов)
-    with _cache_lock:
-        lock = _computing.setdefault(key, threading.Lock())
-    with lock:
-        hit = _cache.get(key)
-        now = time.time()
-        if hit and now - hit[0] < ttl:
-            return Response(hit[1], media_type="application/json")
-        body = json.dumps(compute(), ensure_ascii=False).encode()
-        with _cache_lock:
-            if len(_cache) > 3000:
-                for k in [k for k, (t, _) in _cache.items() if now - t >= 120] or list(_cache)[:1500]:
-                    _cache.pop(k, None)
-                    _computing.pop(k, None)
-            _cache[key] = (now, body)
-    return Response(body, media_type="application/json")
 
+    def fill():
+        with _computing[hash(key) % len(_computing)]:
+            current = _cache_hit(key)
+            if current and time.monotonic() - current[0] < ttl:
+                return current[1]
+            body = json.dumps(compute(), ensure_ascii=False).encode()
+            _cache_put(key, body)
+            return body
+
+    if age < min(ttl * STALE_X, STALE_MAX):
+        _in_bg(key, fill)
+        return Response(hit[1], media_type="application/json")
+    return Response(fill(), media_type="application/json")
 
 def _bump_cache() -> None:
     try:
@@ -579,7 +626,8 @@ def api_listings(request: Request, body: dict | None = None):
         now = int(time.time())
         qr = query_from(request)
         qr.hide_user = hider
-        res = search.search(db.get(), qr, now, False, group_offers=request.query_params.get("group_offers") == "1")
+        res = search.search(db.get(), qr, now, False, group_offers=request.query_params.get("group_offers") == "1",
+                            read=_read_catalog)
         hooks.annotate(db.get(), res["items"])   # «ниже рынка на N %»
         if qr.q and not res.pop("number_search", False):   # как поняли фразу из строки поиска — чипами над выдачей
             ph = search.parse_phrase(qr.q, qr.deal)
@@ -685,7 +733,7 @@ def api_listing(request: Request, body: dict | None = None):
         return _err("не найдено", 404)
     row = offers.merged_listing(conn, row)
     lid = row["id"]
-    group = offers.for_listing(conn, row) if row["is_active"] else None
+    group = offers.for_listing(conn, row, read=_read_catalog) if row["is_active"] else None
     hidden = offers.hidden_ids(conn, user["id"] if user else None)
     reps = offers.representatives(group, hidden) if group else {}
     if lid in reps and reps[lid]["id"] != lid:
@@ -766,7 +814,8 @@ def api_listing(request: Request, body: dict | None = None):
             d["text_price"] = {"price": tp, "ts": row["description_ts"] or row["last_seen"]}
     d["can_edit"] = bool(user) and agent.can_edit(conn, user, row)[0]
     # 31.10: «к рынку» и «почему горячее» — по тем же 15+ похожим, что фильтр; если их меньше — строка «к рынку» по 3+ (ЖК) / 5+ (район)
-    archived = offers.archived_publications(conn, None if group else lid) if row["is_active"] else {}
+    family = tuple(member["id"] for member in group) if group else lid
+    archived = offers.archived_publications(conn, family) if row["is_active"] else {}
     first_seen, migrated, _ = offers.first_publication(group or (row,), archived)
     d.update(first_seen=first_seen, catalog_migrated=bool(migrated))
     if group:
@@ -813,12 +862,13 @@ def api_facets(request: Request, body: dict | None = None):
     if hider:
         qr = query_from(request)
         qr.hide_user = hider
-        return JSONResponse(search.facets(db.get(), qr, int(time.time())))
-    return _cached(request, lambda: search.facets(db.get(), query_from(request), int(time.time())), ttl=60)
+        return JSONResponse(search.facets(db.get(), qr, int(time.time()), read=_read_catalog))
+    return _cached(request, lambda: search.facets(db.get(), query_from(request), int(time.time()), read=_read_catalog), ttl=60)
 
 
 GUEST_MAP_POINTS = 300   # гостю — точные метки с ценой, только если в видимой области не больше стольких; иначе — кружки с числом
-_map_full: dict = {}
+_map_full: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_MAP_CACHE_ENTRIES = 12
 
 
 def _guest_map(request: Request) -> Response:
@@ -827,12 +877,21 @@ def _guest_map(request: Request) -> Response:
     if not _loadtest(request) and _too_often(request, "gmap", 300, 600, who=_ip_key(request)):
         return _err("Слишком много запросов подряд. Подождите пару минут или войдите — 14 дней бесплатно.", 429)
     qp = request.query_params
-    key = "&".join(f"{k}={v}" for k, v in sorted(qp.multi_items()) if k != "bbox")
-    hit = _map_full.get(key)
-    if not hit or time.time() - hit[0] > 45:
-        if len(_map_full) > 300:
-            _map_full.clear()
-        hit = _map_full[key] = (time.time(), search.map_points(db.get(), query_from(request), int(time.time())))
+    conn = db.get()
+    key = (db.get_state(conn, "cache_ver", "0"),
+           tuple(sorted((k, v) for k, v in qp.multi_items() if k not in ("bbox", "sort", "hl"))))
+    with _computing[hash(key) % len(_computing)]:
+        with _cache_lock:
+            hit = _map_full.get(key)
+            if hit:
+                _map_full.move_to_end(key)
+        if not hit or time.monotonic() - hit[0] >= 45:
+            full = search.map_points(conn, query_from(request), int(time.time()), read=_read_catalog)
+            hit = time.monotonic(), full
+            with _cache_lock:
+                _map_full[key] = hit
+                while len(_map_full) > _MAP_CACHE_ENTRIES:
+                    _map_full.popitem(last=False)
     full = hit[1]
     try:
         la1, lo1, la2, lo2 = (float(x) for x in qp.get("bbox", "").split(","))
@@ -869,8 +928,8 @@ def api_map(request: Request, body: dict | None = None):
     if hider:
         qr = query_from(request)
         qr.hide_user = hider
-        return JSONResponse(search.map_points(db.get(), qr, int(time.time())))
-    return _cached(request, lambda: search.map_points(db.get(), query_from(request), int(time.time())), ttl=45)
+        return JSONResponse(search.map_points(db.get(), qr, int(time.time()), read=_read_catalog))
+    return _cached(request, lambda: search.map_points(db.get(), query_from(request), int(time.time()), read=_read_catalog), ttl=45)
 
 
 def api_districts_map(request: Request, body: dict | None = None):
@@ -881,7 +940,7 @@ def api_districts_map(request: Request, body: dict | None = None):
 
 
 def api_stats(request: Request, body: dict | None = None):
-    return _cached(request, _stats, ttl=120)   # цифры первого экрана — каждому посетителю, считаем раз в 2 минуты
+    return _cached(request, _stats_snapshot, ttl=_STATS_TTL)
 
 
 def _stats() -> dict:
@@ -889,7 +948,7 @@ def _stats() -> dict:
     one = lambda sql, *p: conn.execute(sql, p).fetchone()[0]  # noqa: E731
     now = int(time.time())
     day = now - 86400
-    catalog = search.catalog_counts(conn, now)
+    catalog = search.catalog_counts(conn, now, read=_read_catalog)
     return ({
         "active": catalog["sale"] + catalog["rent"], **catalog,
         "messages_24h": one("SELECT COUNT(*) FROM messages WHERE ts >= ?", day),

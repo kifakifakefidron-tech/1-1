@@ -42,7 +42,11 @@
   // ─── форматирование ──────────────────────────────────────────────────────
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const num = (x, d = 0) => Number(x).toLocaleString("ru-RU", { maximumFractionDigits: d });
+  const numberFormats = new Map();
+  const num = (x, d = 0) => {
+    if (!numberFormats.has(d)) numberFormats.set(d, new Intl.NumberFormat("ru-RU", { maximumFractionDigits: d }));
+    return numberFormats.get(d).format(x);
+  };
 
   function fmtPrice(p, deal) {
     if (p == null) return "Цена не указана";
@@ -167,18 +171,23 @@
     const idempotent = !opts.method || opts.method === "GET";
     let last;
     for (let i = 0; i < (idempotent ? tries : 1); i++) {
+      if (opts.signal?.aborted) throw new DOMException("Запрос отменён", "AbortError");
       const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 15000);
+      const abort = () => ctl.abort();
+      opts.signal?.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(abort, 15000);
       try {
         const r = await fetch(url, { credentials: "same-origin", ...opts, signal: ctl.signal });
-        clearTimeout(timer);
         if (r.status < 500 || i === tries - 1) return r;
         last = r;
       } catch (e) {
-        clearTimeout(timer);
+        if (opts.signal?.aborted) throw e;
         last = e;
+      } finally {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", abort);
       }
-      await sleep(500 * (i + 1) * (i + 1));  // 0,5 с, 2 с
+      if (i + 1 < (idempotent ? tries : 1)) await sleep(500 * (i + 1) * (i + 1));
     }
     if (last instanceof Response) return last;
     throw last;
@@ -190,9 +199,29 @@
     return r.json();
   }
 
+  const pendingReads = new Map();
+
+  function cancelRead(key) {
+    pendingReads.get(key)?.controller.abort();
+    pendingReads.delete(key);
+  }
+
+  function readLatest(key, url, send = getJSON) {
+    const previous = pendingReads.get(key);
+    if (previous?.url === url) return previous.promise;
+    cancelRead(key);
+    const controller = new AbortController();
+    const request = { url, controller };
+    request.promise = send(url, { signal: controller.signal }).finally(() => {
+      if (pendingReads.get(key) === request) pendingReads.delete(key);
+    });
+    pendingReads.set(key, request);
+    return request.promise;
+  }
+
   // POST/GET с понятной ошибкой: { ok, status, data }
-  async function call(url, body, method) {
-    const opts = { credentials: "same-origin", method: method || (body !== undefined ? "POST" : "GET") };
+  async function call(url, body, method, options = {}) {
+    const opts = { credentials: "same-origin", ...options, method: method || (body !== undefined ? "POST" : "GET") };
     if (body !== undefined) { opts.headers = { "Content-Type": "application/json" }; opts.body = JSON.stringify(body); }
     try {
       const r = await fetchRetry(url, opts);
@@ -320,15 +349,21 @@
       `<button type="button" class="chip on x" data-complex="${esc(c)}" aria-label="Убрать ЖК ${esc(c)}">${esc(c)}</button>`).join("");
   }
 
+  const facetOrder = new Intl.Collator("ru", { sensitivity: "base", numeric: true });
+  const facetName = (name) => name.replace(/^(жк|мкр)\s+/i, "").replace(/[«»"]/g, "");
+
   async function loadFacets() {
     const seq = reqSeq;
+    const params = apiParams();
+    params.delete("sort");
+    params.delete("hl");
     let f;
-    try { f = await getJSON(`/api/facets?${apiParams()}`); } catch { return; }
+    try { f = await readLatest("facets", `/api/facets?${params}`); } catch { return; }
     if (seq !== reqSeq) return;
     const counts = new Map(f.districts.map((d) => [d.name, d.n]));
     districtCounts = counts;
     // 24.10g (Артём): районы и ЖК в фильтрах — по алфавиту (ё = е, без «ЖК» и кавычек)
-    const abc = (a, b) => String(a).replace(/^(жк|мкр)\s+/i, "").replace(/[«»"]/g, "").localeCompare(String(b).replace(/^(жк|мкр)\s+/i, "").replace(/[«»"]/g, ""), "ru", { sensitivity: "base", numeric: true });
+    const abc = (a, b) => facetOrder.compare(facetName(a), facetName(b));
     const names = [...f.districts.map((d) => d.name), ...state.districts.filter((d) => !counts.has(d))].sort(abc);
     // районы и ЖК — список с поиском и галочками (pickers.js); выбранные — ещё и чипами ниже (✕ — убрать)
     $("fDistricts").innerHTML = names.map((n) => `<option value="${esc(n)}" data-meta="${counts.get(n) ?? 0}"${state.districts.includes(n) ? " selected" : ""}>${esc(n)}</option>`).join("");
@@ -652,7 +687,7 @@
     $("q").value = state.q;
     refresh();
   });
-  async function loadList(append = false, keepFav = false) {
+  async function loadList(append = false, keepFav = false, metaReady) {
     const seq = append ? reqSeq : ++reqSeq;
     if (!append) {
       page = 1;
@@ -663,14 +698,22 @@
     let data;
     try {
       if (favMode) {
-        if (!keepFav || !favItems.length) favItems = (await getJSON("/api/favorites")).items;   // фильтр по статусу — без запроса
+        if (!keepFav || !favItems.length) {
+          const result = await readLatest("list", "/api/favorites");
+          if (seq !== reqSeq) return;
+          favItems = result.items;
+        }
         const items = favStatus ? favItems.filter((o) => (favStatus === "none" ? !o.status : o.status === favStatus)) : favItems;
         data = { total: items.length, page: 1, pages: 1, items };
       } else {
-        data = await getJSON(`/api/listings?${apiParams({ page, size: PAGE_SIZE, group_offers: 1 })}`);
+        data = await readLatest("list", `/api/listings?${apiParams({ page, size: PAGE_SIZE, group_offers: 1 })}`);
+        if (metaReady) await metaReady;
       }
-    } catch {
-      if (seq === reqSeq) $("count").textContent = "Не получилось загрузить. Обновите страницу.";
+    } catch (error) {
+      if (seq === reqSeq && error.name !== "AbortError") {
+        $("results").classList.remove("busy");
+        $("count").textContent = "Не получилось загрузить. Обновите страницу.";
+      }
       return;
     }
     if (seq !== reqSeq) return;
@@ -697,7 +740,7 @@
     data.items.forEach((o) => known.set(o.id, o));
     const html = data.items.map((o, i) => {
       const card = itemHTML(o);
-      return compactScreen.matches ? card : card.replace('<li class="item', `<li style="--d:${Math.min(i, 12) * 35}ms" class="item`);
+      return compactScreen.matches ? card : card.replace('<li class="item', `<li style="--d:${Math.min(i, 4) * 20}ms" class="item`);
     }).join("");
     if (append) $("results").insertAdjacentHTML("beforeend", html);
     else $("results").innerHTML = html || (favMode
@@ -1099,8 +1142,8 @@
       map.on("moveend", () => { if (!me() && mapFitted && state.view === "map") { clearTimeout(guestMoveT); guestMoveT = setTimeout(() => loadMap("keep"), 350); } });
     }
     let res;
-    try { res = await getJSON(`/api/map?${q}`); } catch { return; }
-    if (seq !== reqSeq) return;
+    try { res = await readLatest("map", `/api/map?${q}`); } catch { return; }
+    if (seq !== reqSeq || state.view !== "map") return;
     const pts = res.points;
     const cxs = res.complexes || [];
     const agg = res.agg || [];
@@ -1165,7 +1208,11 @@
     const isMap = state.view === "map";
     const was = document.body.classList.contains("map-mode");
     $("mapWrap").hidden = !isMap;
-    if (!isMap) { $("mapNote").hidden = true; closeMapCard(); }
+    if (!isMap) {
+      cancelRead("map");
+      $("mapNote").hidden = true;
+      closeMapCard();
+    }
     $("results").hidden = isMap;
     if (isMap) $("loadMore").hidden = true;
     // акт 14.10 / 16.11: карта — отдельный экран: на компьютере фильтры слева, карта справа на всю высоту;
@@ -1317,9 +1364,10 @@
       ["Посёлок", o.settlement && o.settlement !== o.district ? o.settlement : null], ["Адрес", o.street ? `ул. ${o.street}${o.house ? ", " + o.house : ""}` : null],
     ].filter(([, v]) => v != null && v !== "").map(([k, v]) => `<div${String(v).length > 13 ? ' class="wide"' : ""}><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("");
     const photos = o.photos || [];
-    const gallery = photos.length
-      ? `<div class="dv-gal-wrap"><div class="dv-gal${photos.length === 1 ? " one" : ""}" data-lb="obj">${photos.map((u, i) => `<a href="${esc(u)}" aria-label="Открыть фото ${i + 1}"><img src="${esc(compactScreen.matches ? pic(o, i) : u)}" data-full="${esc(u)}" alt="${esc(o.title)} — фото ${i + 1}" decoding="async" ${i ? 'loading="lazy"' : ""}></a>`).join("")}</div>
-        ${photos.length > 1 ? `<button type="button" class="ph-nav prev" data-gal-step="-1" aria-label="Назад">${ic("chevron-left")}</button>
+    const galleryPhotos = o.loading ? photos.slice(0, 1) : photos;
+    const gallery = galleryPhotos.length
+      ? `<div class="dv-gal-wrap"><div class="dv-gal${photos.length === 1 ? " one" : ""}" data-lb="obj">${galleryPhotos.map((u, i) => `<a href="${esc(u)}" aria-label="Открыть фото ${i + 1}"><img src="${esc(compactScreen.matches || o.loading ? pic(o, i) : u)}" data-full="${esc(u)}" alt="${esc(o.title)} — фото ${i + 1}" decoding="async" ${i ? 'loading="lazy"' : 'fetchpriority="high"'}></a>`).join("")}</div>
+        ${galleryPhotos.length > 1 ? `<button type="button" class="ph-nav prev" data-gal-step="-1" aria-label="Назад">${ic("chevron-left")}</button>
           <button type="button" class="ph-nav next" data-gal-step="1" aria-label="Вперёд">${ic("chevron")}</button>` : ""}</div>`
       : "";
     const m = o.market;
@@ -1444,7 +1492,7 @@
       : o.phones_masked && o.phones_masked.length ? (u ? `<button type="button" class="dv-bar-b call" data-pay>${ic("phone")}Позвонить</button>`
         : `<button type="button" class="dv-bar-b call" data-login>${ic("phone")}Позвонить</button>`) : "";
     const bar = gone || o.loading ? "" : (toolsAccess || callBtn) ? `<div class="dv-bar">${toolsAccess ? `<button type="button" class="dv-bar-b client" data-client-open="${o.id}">${ic("users")}Клиенту</button>` : ""}${callBtn}</div>` : "";
-    return `
+    const header = `
       ${gone ? `<div class="dv-gone">${ic("alert")}<span><b>${esc((o.gone && o.gone.title) || "Объект снят с продажи")}</b>
         <small>${esc((o.gone && o.gone.text) || "")}${o.last_seen && !o.appletv ? ` Последнее сообщение — ${esc(new Date(o.last_seen * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" }))}.` : ""}</small></span>
         ${o.merged_into ? `<a class="pill" href="/?open=${o.merged_into}" target="_top">Открыть основную карточку</a>`
@@ -1461,7 +1509,9 @@
           ${o.price_doubt ? `<p class="dv-tp">${ic("alert")}<span>Цена записана в объявлении неоднозначно (например, «5400» без «тыс.» или «млн»). Уточните у агента —
             в сортировках по цене и фильтрах этот объект не участвует.</span></p>` : ""}
         </div>
-        ${tiles ? `<div class="dv-tiles">${tiles}</div>` : ""}
+        ${tiles ? `<div class="dv-tiles">${tiles}</div>` : ""}`;
+    if (o.loading) return `${header}<p class="dv-vague" role="status">Загружаем детали объекта…</p></div>`;
+    return `${header}
         <section class="dv-sec"><div class="dv-desc-head">
           <p class="dv-sec-h">Описание</p>
           <button type="button" class="dv-number" data-copy-object-number="${esc(objectNumber)}"
@@ -2454,15 +2504,15 @@
       : `${item.approximate ? "≈ " : ""}${item.distance_m < 1000 ? `${num(item.distance_m)} м` : `${num(item.distance_m / 1000, 1)} км`}`;
     const label = item.same_house ? "В этом доме" : distance;
     const photo = item.photo
-      ? `<img src="${esc(item.preview || thumb(item.photo))}" data-full="${esc(item.photo)}" loading="lazy" decoding="async" alt="">`
-      : ic("home");
-    return `<li><button type="button" class="dv-similar-card" data-similar-id="${esc(item.id)}">
-      <span class="dv-similar-image" aria-hidden="true">${photo}</span>
+      ? `<span class="dv-similar-image" aria-hidden="true"><img src="${esc(item.preview || thumb(item.photo))}" data-full="${esc(item.photo)}" loading="lazy" decoding="async" alt=""></span>`
+      : `<span class="dv-similar-image item-photo none">${LOGO}<span>Фото у агента</span></span>`;
+    return `<li><button type="button" class="dv-similar-card${item.photo ? " with-photo" : ""}" data-similar-id="${esc(item.id)}">
+      ${photo}
       <span class="dv-similar-info">
         <strong>${esc(fmtPrice(item.price, item.deal))}</strong>
-        <span>${esc(item.title)}</span>
+        <span class="dv-similar-title">${esc(item.title)}</span>
         ${address ? `<span class="dv-similar-address">${esc(address)}</span>` : ""}
-        <span class="dv-similar-label">${esc(label)}${item.strely ? " · Стрелы" : ""}</span>
+        <span class="dv-similar-label${item.strely ? " partner" : ""}">${esc(label)}${item.strely ? " · Стрелы" : ""}</span>
       </span></button></li>`;
   }
 
@@ -2550,8 +2600,11 @@
     clearDetailMap();
     clearDetailSimilar();
     const pre = known.get(id);
+    const fb = $("detailFav");
+    fb.disabled = true;
+    delete fb.dataset.fav;
     body.setAttribute("aria-busy", "true");
-    if (pre && !compactScreen.matches) {
+    if (pre) {
       body.innerHTML = detailHTML({ ...pre, market: pre.offer_group ? null : pre.market,
         phones_masked: null, history: [], loading: true });
     } else {
@@ -2560,7 +2613,7 @@
     openDlg(dlg);
     renderDetailOffers(opts.deal || pre?.deal || detailGroup?.deal || state.deal);
     dlg.scrollTop = 0;
-    const r = await call(`/api/listings/${id}`);  // тихие повторы — внутри call()
+    const r = await readLatest("detail", `/api/listings/${id}`, (url, options) => call(url, undefined, "GET", options));
     if (request !== detailRequest) return;  // пока грузилось, открыли другой объект или закрыли окно
     body.removeAttribute("aria-busy");
     if (r.ok) {
@@ -2587,8 +2640,8 @@
       watchDetailMap(r.data);
       dlg.scrollTop = opts.restore?.top ?? top;
       watchDetailSimilar(id, opts.restore);
-      const fb = $("detailFav");
       if (!fb.innerHTML) fb.innerHTML = HEART;
+      fb.disabled = false;
       fb.dataset.fav = id;
       fb.classList.toggle("on", !!r.data.favorite);
       fb.setAttribute("aria-label", r.data.favorite ? "Убрать из избранного" : "В избранное");
@@ -3475,7 +3528,9 @@
       clearDetailMap();
       clearDetailSimilar();
       $("detailBody").querySelector(".dv-videos")?.remove();
-      detailRequest++; detailGroup = matchedOffers = null;
+      detailRequest++;
+      cancelRead("detail");
+      detailGroup = matchedOffers = null;
       detailStack = []; openedId = 0; setOpenParam(null); toParent("close");
     });
 
@@ -3642,8 +3697,13 @@
       toParent($("detail").open ? "ready" : "gone");   // объект сняли/удалили — странице-хозяину нечего показывать
       return;
     }
-    initHero();
-    try { meta = await getJSON("/api/meta"); } catch { /* страница всё равно покажет список */ }
+    const sp = new URLSearchParams(location.search);
+    const savedId = Number(sp.get("saved"));
+    const openId = Number(sp.get("open"));
+    const metaReady = getJSON("/api/meta").then((data) => { meta = data; }).catch(() => {});
+    const firstList = !savedId && !openId && !sp.has("fav") && state.view === "list"
+      ? loadList(false, false, metaReady) : null;
+    await metaReady;
     renderTypes();
     renderAccount();
     if (state.areaMin || state.areaMax || state.landMin || state.landMax || state.notFirst || state.notLast
@@ -3655,20 +3715,27 @@
     syncControls();
     bind();
     setTab(state.view === "map" ? "map" : "list");
-    refresh();
-    const sp = new URLSearchParams(location.search);
-    await loadSavedSearches();
-    const savedId = Number(sp.get("saved"));
+    if (openId) openDetail(openId);  // ссылка на объект: /?open=123
+    initHero();
+    if (firstList) {
+      applyView();
+      const seq = reqSeq;
+      firstList.then(() => { if (seq === reqSeq) loadFacets(); });
+    }
+    const savedReady = loadSavedSearches();
+    let openedSaved = false;
     if (savedId) {
+      await savedReady;
       const since = Number(sp.get("since")) || 0;
-      if (savedList.some((s) => s.id === savedId)) applySaved(savedId, since);
+      openedSaved = savedList.some((item) => item.id === savedId);
+      if (openedSaved) applySaved(savedId, since);
       else {
         sp.delete("saved"); sp.delete("since");
         history.replaceState(null, "", sp.toString() ? `?${sp}` : location.pathname);
       }
     }
-    const openId = Number(sp.get("open"));
-    if (openId) openDetail(openId);  // ссылка на объект: /?open=123
+    if (!firstList && !openedSaved && !(sp.has("fav") && me())) refresh();
+    else if (sp.has("fav") && me()) loadFacets();
     // Ссылки со страницы уведомлений: открыть нужный раздел и убрать служебный параметр из адреса
     // Из админки «Карта»: /?open=ID&geo=none — сразу окно правки точки, после сохранения — следующий объект
     if (openId && sp.get("place") && me() && me().is_admin) {

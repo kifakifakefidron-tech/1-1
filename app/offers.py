@@ -424,30 +424,38 @@ def agent_publications(group, repeated: dict) -> dict[int, tuple[int, int, int]]
     return {lid: first[rep["id"]] for lid, rep in reps.items()}
 
 
-def archived_publications(conn: sqlite3.Connection, lid: int | None = None) -> dict[int, tuple[int, int, int]]:
+def archived_publications(conn: sqlite3.Connection, lid: int | tuple[int, ...] | None = None) -> dict[int, tuple[int, int, int]]:
     """Первая публикация подтверждённого дубля учитывается и после снятия предложения."""
     by_id = {}
-    endpoint = " AND (a.id = ? OR b.id = ?)" if lid is not None else ""
+    scope = json.dumps((lid,) if isinstance(lid, int) else lid) if lid is not None else None
+    pairs = "dup_pairs"
+    params = ()
+    if scope is not None:
+        pairs = """(
+            SELECT a, b, status FROM dup_pairs WHERE a IN (SELECT value FROM json_each(?))
+            UNION
+            SELECT a, b, status FROM dup_pairs WHERE b IN (SELECT value FROM json_each(?))
+        )"""
+        params = (scope, scope)
     for active_id, first_seen, migrated, old_id in conn.execute(f"""SELECT
         CASE WHEN a.is_active THEN a.id ELSE b.id END,
         CASE WHEN a.is_active THEN b.first_seen ELSE a.first_seen END,
         CASE WHEN a.is_active THEN b.catalog_migrated ELSE a.catalog_migrated END,
         CASE WHEN a.is_active THEN b.id ELSE a.id END
-        FROM dup_pairs p JOIN listings a ON a.id = p.a JOIN listings b ON b.id = p.b
-        WHERE p.status IN {LINK_TYPES} AND a.deal = b.deal AND a.is_active != b.is_active{endpoint}""",
-        (lid, lid) if lid is not None else ()):
+        FROM {pairs} p JOIN listings a ON a.id = p.a JOIN listings b ON b.id = p.b
+        WHERE p.status IN {LINK_TYPES} AND a.deal = b.deal AND a.is_active != b.is_active""", params):
         published = first_seen, migrated, old_id
         by_id[active_id] = min(published, by_id.get(active_id, published))
-    scope = "AND k.id=?" if lid is not None else ""
+    kept_scope = "AND k.id IN (SELECT value FROM json_each(?))" if scope is not None else ""
     for keep, first_seen, migrated, original in conn.execute(f"""WITH RECURSIVE merged(keep, source, first_seen, migrated) AS (
         SELECT k.id, s.id, s.first_seen, s.catalog_migrated
         FROM listings s JOIN listings k ON k.id=s.merged_into
-        WHERE s.hidden_reason=? AND k.is_active=1 {scope}
+        WHERE s.hidden_reason=? AND s.merged_into IS NOT NULL AND k.is_active=1 {kept_scope}
         UNION ALL
         SELECT m.keep, s.id, s.first_seen, s.catalog_migrated FROM listings s JOIN merged m ON s.merged_into=m.source
         WHERE s.hidden_reason=?
     ) SELECT keep, first_seen, migrated, source FROM merged""",
-        (MERGED_REPEAT, lid, MERGED_REPEAT) if lid is not None else (MERGED_REPEAT, MERGED_REPEAT)):
+        (MERGED_REPEAT, scope, MERGED_REPEAT) if scope is not None else (MERGED_REPEAT, MERGED_REPEAT)):
         published = first_seen, migrated, original
         by_id[keep] = min(published, by_id.get(keep, published))
     return by_id
@@ -539,7 +547,10 @@ def _build_groups(conn: sqlite3.Connection):
     pairs = set(approved)
     buckets = defaultdict(list)
     photo_addresses = defaultdict(set)
-    places = {lid: place_keys(row) for lid, row in rows.items()}
+    @lru_cache(maxsize=None)
+    def places(lid):
+        return place_keys(rows[lid])
+
     phonegroups.refresh(conn)
     for lid, row in rows.items():
         key = _photo_address_key(row)
@@ -553,14 +564,24 @@ def _build_groups(conn: sqlite3.Connection):
             buckets[key].append((lid, photos, phones))
     single_photo = {photo for photo, addresses in photo_addresses.items() if len(addresses) == 1}
     for members in buckets.values():
-        for (a, photos_a, phones_a), (b, photos_b, phones_b) in combinations(members, 2):
-            pair = (min(a, b), max(a, b))
+        by_photo = defaultdict(list)
+        by_id = {}
+        for lid, photos, phones in members:
+            by_id[lid] = photos, phones
+            for photo in photos & single_photo:
+                by_photo[photo].append(lid)
+        candidates = {tuple(sorted(pair)) for ids in by_photo.values() for pair in combinations(ids, 2)}
+        for a, b in candidates:
+            if (a, b) in decisions or (a, b) in manual_blocks:
+                continue
+            photos_a, phones_a = by_id[a]
+            photos_b, phones_b = by_id[b]
             same_contact = bool(phones_a & phones_b)
             if same_contact and (phones_a != phones_b or agent_key(rows[a]) != agent_key(rows[b])):
                 continue
-            if pair not in decisions and pair not in manual_blocks and not review_price_gap(rows[a], rows[b]) and not identity_conflict(rows[a], rows[b]) \
+            if not review_price_gap(rows[a], rows[b]) and not identity_conflict(rows[a], rows[b]) \
                     and _matching_photos(rows[a], rows[b], photos_a & photos_b, single_photo, exact=same_contact):
-                pairs.add(pair)
+                pairs.add((a, b))
     verified_roots = _connected_ids(pairs.difference(approved) | verified_links.intersection(approved))
 
     def family(lid):
@@ -583,7 +604,7 @@ def _build_groups(conn: sqlite3.Connection):
         families = tuple(sorted((family(a), family(b))))
         return (a in repeats or b in repeats) and (families[0] == families[1] or families in market_families) \
             and property_type(rows[a]["type"]) == property_type(rows[b]["type"]) \
-            and not _conflicts(rows[a], rows[b], places[a], places[b])
+            and not _conflicts(rows[a], rows[b], places(a), places(b))
 
     linked = {}
     manual_groups = set()
@@ -643,10 +664,14 @@ def review_group_ids(conn: sqlite3.Connection):
                  for roots in (manual, verified))
 
 
-def for_listing(conn: sqlite3.Connection, row: sqlite3.Row, hide_user: int | None = None):
+def for_listing(conn: sqlite3.Connection, row: sqlite3.Row, hide_user: int | None = None, *, read=None):
     lid = row["id"]
+    def find_group():
+        index = read(conn, groups) if read is not None and hide_user is None else groups(conn, hide_user)
+        return index.get(lid)
+
     if conn.execute(f"SELECT 1 FROM dup_pairs WHERE status IN {LINK_TYPES} AND (a = ? OR b = ?)", (lid, lid)).fetchone():
-        return groups(conn, hide_user).get(lid)
+        return find_group()
     photos = _photo_keys(row["photos"])
     if photos and _photo_address_key(row) is not None:
         shared = " OR ".join("instr(photos, ?) > 0" for _ in photos)
@@ -654,7 +679,7 @@ def for_listing(conn: sqlite3.Connection, row: sqlite3.Row, hide_user: int | Non
             AND type IN ('flat', 'new') AND deal = ? AND floor = ? AND area = ?
             AND street IS NOT NULL AND house IS NOT NULL AND ({shared}) LIMIT 1""",
             (lid, row["deal"], row["floor"], row["area"], *photos)).fetchone():
-            return groups(conn, hide_user).get(lid)
+            return find_group()
     return None
 
 
