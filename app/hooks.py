@@ -54,7 +54,7 @@ REPAIR_LABEL = {"yes": "с ремонтом", "no": "без ремонта"}
 MARKET_SHOW_N = {"cx": 3, "d": 5}   # для строки «к рынку» в окне объекта хватает и меньшего числа (для «Горячего» — HOT_MIN_N)
 
 
-def market(conn: sqlite3.Connection) -> dict:
+def market(conn: sqlite3.Connection, *, load_groups=None) -> dict:
     """Медиана цены за м² по ЖК и по району (для квартир) — отдельно по комнатам (room_group) и ещё отдельно по ремонту;
     пересчёт раз в 10 минут."""
     if time.time() - _market["t"] < 600:
@@ -64,7 +64,7 @@ def market(conn: sqlite3.Connection) -> dict:
             return _market["data"]
         from . import offers
 
-        unique = offers.groups(conn)
+        unique = load_groups() if load_groups is not None else offers.groups(conn)
         buckets: dict[tuple, list[int]] = {}
         for r in conn.execute("""SELECT id, deal, type, complex, district, price_m2, rooms, room_kind, repair FROM listings
                                  WHERE is_active = 1 AND price_m2 IS NOT NULL AND type IN ('flat', 'new')
@@ -88,7 +88,7 @@ def market(conn: sqlite3.Connection) -> dict:
         return data
 
 
-def market_for(conn: sqlite3.Connection, o: dict, min_n: int | None = None) -> dict | None:
+def market_for(conn: sqlite3.Connection, o: dict, min_n: int | None = None, *, load_groups=None) -> dict | None:
     """С чем сравнить цену за м² (31.10, Артём): самые похожие, где их достаточно —
     1) те же комнаты и тот же ремонт в этом ЖК, 2) те же комнаты в ЖК, 3) комнаты + ремонт в районе, 4) комнаты в районе.
     min_n — сколько похожих нужно (для «Горячего» — HOT_MIN_N; без него — MARKET_SHOW_N: строка «к рынку» в окне объекта).
@@ -96,16 +96,16 @@ def market_for(conn: sqlite3.Connection, o: dict, min_n: int | None = None) -> d
     или None, если сравнить не с чем."""
     if not o.get("price_m2"):
         return None
-    return _market_comparison(_market_basis(conn, o, min_n), o["price_m2"], o.get("area"))
+    return _market_comparison(_market_basis(conn, o, min_n, load_groups), o["price_m2"], o.get("area"))
 
 
-def _market_basis(conn, o: dict, min_n: int | None) -> dict | None:
+def _market_basis(conn, o: dict, min_n: int | None, load_groups=None) -> dict | None:
     if _group(o.get("type")) != "flat":
         return None
     g = room_group(o)
     if g is None:   # комнаты не знаем — сравнивать студию с трёшкой нельзя
         return None
-    m = market(conn)
+    m = market(conn, load_groups=load_groups) if load_groups is not None else market(conn)
     rp = o.get("repair") if o.get("repair") in REPAIR_LABEL else None
     places = ([("cx", geo.complex_key(o["complex"]), f"в ЖК {o['complex']}")] if o.get("complex") else []) \
         + ([("d", o["district"], f"в районе {o['district']}")] if o.get("district") else [])
@@ -130,13 +130,13 @@ def _market_comparison(basis: dict | None, price_m2: float, area: float | None) 
     return {**basis, "diff": diff, "price": round(basis["median"] * area) if area else None}
 
 
-def offer_market(conn, group, price: int | None, strong_only: bool = False) -> dict | None:
+def offer_market(conn, group, price: int | None, strong_only: bool = False, *, load_groups=None) -> dict | None:
     """Одна выборка и площадь для всех предложений объекта, процент — по цене выбранного предложения."""
     if not price:
         return None
     for min_n in ((HOT_MIN_N,) if strong_only else (HOT_MIN_N, None)):
         for row in group:
-            if row["area"] and (basis := _market_basis(conn, dict(row), min_n)):
+            if row["area"] and (basis := _market_basis(conn, dict(row), min_n, load_groups)):
                 return _market_comparison(basis, price / row["area"], row["area"])
     return None
 
@@ -153,7 +153,8 @@ def update_market_diff(conn: sqlite3.Connection) -> int:
         mk = None
         if not r["price_doubt"]:
             group = groups.get(r["id"]) if r["source"] != "own" else None
-            mk = offer_market(conn, group, r["price"], strong_only=True) if group else market_for(conn, dict(r), HOT_MIN_N)
+            mk = (offer_market(conn, group, r["price"], strong_only=True, load_groups=lambda: groups) if group
+                  else market_for(conn, dict(r), HOT_MIN_N, load_groups=lambda: groups))
         diff = mk["diff"] if mk else None
         if diff != r["market_diff"]:
             changed.append((diff, r["id"], r["price"], r["price_m2"], r["owner_edited_at"]))
@@ -180,7 +181,7 @@ def is_hot(it: dict, now: int | None = None) -> str | None:
     return None
 
 
-def annotate(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
+def annotate(conn: sqlite3.Connection, items: list[dict], *, load_groups=None) -> list[dict]:
     """Для карточек в списке: «ниже рынка на N %» (только заметная разница), отметка «горячее» и шкала к рынку."""
     # 31.10 (Артём: «в фильтре «Горячие» есть карточки без рамки»): фильтр берёт listings.market_diff (пересчёт раз в 15 мин),
     # а рамка считала разницу заново — средние успевали сдвинуться, и объект на границе (−15 %) был в фильтре, но без рамки.
@@ -215,8 +216,8 @@ def annotate(conn: sqlite3.Connection, items: list[dict]) -> list[dict]:
             it["hot"] = is_hot(hot_input)
             it["price_doubt"] = bool(doubt and price is None)
             continue
-        mk = market_for(conn, it, HOT_MIN_N) if diff is not None and not doubt else None
         ok = diff is not None and diff <= HOT_MIN_DIFF
+        mk = market_for(conn, it, HOT_MIN_N, load_groups=load_groups) if ok and not doubt else None
         it["market_diff"] = diff if ok else None
         it["market_n"] = mk["n"] if ok and mk else None   # «ниже рынка на 18 % · по 23 объектам»
         it["hot"] = is_hot({**it, "market_diff_raw": diff, "hot_enabled": price_info.get("hot_enabled", True)})

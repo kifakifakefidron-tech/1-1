@@ -1369,7 +1369,7 @@
     const photos = o.photos || [];
     const galleryPhotos = o.loading ? photos.slice(0, 1) : photos;
     const gallery = galleryPhotos.length
-      ? `<div class="dv-gal-wrap"><div class="dv-gal${photos.length === 1 ? " one" : ""}" data-lb="obj">${galleryPhotos.map((u, i) => `<a href="${esc(u)}" aria-label="Открыть фото ${i + 1}"><img src="${esc(compactScreen.matches || o.loading ? pic(o, i) : u)}" data-full="${esc(u)}" alt="${esc(o.title)} — фото ${i + 1}" decoding="async" ${i ? 'loading="lazy"' : 'fetchpriority="high"'}></a>`).join("")}</div>
+      ? `<div class="dv-gal-wrap"><div class="dv-gal${photos.length === 1 ? " one" : ""}" data-lb="obj">${galleryPhotos.map((u, i) => `<a href="${esc(u)}" aria-label="Открыть фото ${i + 1}"><img src="${esc(compactScreen.matches || (o.loading && !o.initialPreview) ? pic(o, i) : u)}" data-full="${esc(u)}" alt="${esc(o.title)} — фото ${i + 1}" decoding="async" ${i ? 'loading="lazy"' : 'fetchpriority="high"'}></a>`).join("")}</div>
         ${galleryPhotos.length > 1 ? `<button type="button" class="ph-nav prev" data-gal-step="-1" aria-label="Назад">${ic("chevron-left")}</button>
           <button type="button" class="ph-nav next" data-gal-step="1" aria-label="Вперёд">${ic("chevron")}</button>` : ""}</div>`
       : "";
@@ -2602,21 +2602,25 @@
     setOpenParam(id);
     clearDetailMap();
     clearDetailSimilar();
-    const pre = known.get(id);
+    const pre = opts.preview || known.get(id);
     const fb = $("detailFav");
     fb.disabled = true;
     delete fb.dataset.fav;
     body.setAttribute("aria-busy", "true");
     if (pre) {
       body.innerHTML = detailHTML({ ...pre, market: pre.offer_group ? null : pre.market,
-        phones_masked: null, history: [], loading: true });
+        phones_masked: null, history: [], loading: true, initialPreview: !!opts.preview });
+      body.dataset.previewRenderMs = String(Math.round(performance.now()));
     } else {
       body.innerHTML = `<div class="d-loading">${LOGO}<p id="dTitle">${pre ? esc(pre.title) : "Открываем объект…"}</p></div>`;
     }
     openDlg(dlg);
     renderDetailOffers(opts.deal || pre?.deal || detailGroup?.deal || state.deal);
     dlg.scrollTop = 0;
-    const r = await readLatest("detail", `/api/listings/${id}`, (url, options) => call(url, undefined, "GET", options));
+    const [r] = await Promise.all([
+      readLatest("detail", `/api/listings/${id}`, (url, options) => call(url, undefined, "GET", options)),
+      opts.metaReady,
+    ]);
     if (request !== detailRequest) return;  // пока грузилось, открыли другой объект или закрыли окно
     body.removeAttribute("aria-busy");
     if (r.ok) {
@@ -3434,7 +3438,7 @@
     document.addEventListener("load", (e) => {
       if (e.target.tagName === "IMG") e.target.classList.add("loaded");
     }, true);
-    ["detail", "loginDlg", "cabinetDlg", "cmpDlg", "pickDlg"].forEach((id) => swipeToClose($(id)));
+    ["loginDlg", "cabinetDlg", "cmpDlg", "pickDlg"].forEach((id) => swipeToClose($(id)));
     renderCmpBar();
     $("pickList").addEventListener("click", async (e) => {
       const b = e.target.closest("[data-pick-tog]");
@@ -3479,9 +3483,7 @@
       if (li && li === e.target && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSearchCard(Number(li.dataset.id)); }
     });
 
-    const detail = $("detail");
-    bindOfferNavigation(detail);
-    $("closeDetail").addEventListener("click", () => closeDlg(detail));
+
     $("geoSave").addEventListener("click", () => {
       const ll = geoMarker.getLatLng();
       saveGeo({ lat: ll.lat, lon: ll.lng });
@@ -3523,19 +3525,7 @@
       toast("Метка перенесена — проверьте и нажмите «Сохранить точку»");
     });
     $("geoAuto").addEventListener("click", () => saveGeo({ auto: true }));
-    $("detailBack").addEventListener("click", () => {
-      const prev = detailStack.pop();
-      if (prev) openDetail(prev.id, { restore: prev });
-    });
-    detail.addEventListener("close", () => {
-      clearDetailMap();
-      clearDetailSimilar();
-      $("detailBody").querySelector(".dv-videos")?.remove();
-      detailRequest++;
-      cancelRead("detail");
-      detailGroup = matchedOffers = null;
-      detailStack = []; openedId = 0; setOpenParam(null); toParent("close");
-    });
+
 
     $("accountBtn").addEventListener("click", () => (me() ? (location.href = "/cabinet") : openLogin()));
 
@@ -3688,24 +3678,56 @@
     } catch { /* без цифр — тоже красиво */ }
   }
 
+  function bindDetail() {
+    const detail = $("detail");
+    bindOfferNavigation(detail);
+    swipeToClose(detail);
+    $("closeDetail").addEventListener("click", () => closeDlg(detail));
+    $("detailBack").addEventListener("click", () => {
+      const prev = detailStack.pop();
+      if (prev) openDetail(prev.id, { restore: prev });
+    });
+    detail.addEventListener("close", () => {
+      clearDetailMap();
+      clearDetailSimilar();
+      $("detailBody").querySelector(".dv-videos")?.remove();
+      detailRequest++;
+      cancelRead("detail");
+      detailGroup = matchedOffers = null;
+      detailStack = []; openedId = 0; setOpenParam(null); toParent("close");
+    });
+  }
+
+  function initialPreview(id) {
+    const payload = $("listingInitial")?.dataset.listing;
+    if (!payload) return null;
+    try {
+      const listing = JSON.parse(payload);
+      return listing.id === id ? listing : null;
+    } catch {
+      return null;
+    }
+  }
+
   async function init() {
     readUrl();
-    state.notLast = false;   // фильтр «не последний этаж» убран (этажность домов в чатах пишут по-разному)
-    if (EMBED) {   // только окно объекта: без списка, карты и первого экрана
-      try { meta = await getJSON("/api/meta"); } catch { /* */ }
-      renderTypes();
-      renderAccount();
-      syncControls();
-      bind();
-      const id = Number(new URLSearchParams(location.search).get("open"));
-      if (id) await openDetail(id);
-      toParent($("detail").open ? "ready" : "gone");   // объект сняли/удалили — странице-хозяину нечего показывать
-      return;
-    }
+    state.notLast = false;
     const sp = new URLSearchParams(location.search);
     const savedId = Number(sp.get("saved"));
     const openId = Number(sp.get("open"));
     const metaReady = getJSON("/api/meta").then((data) => { meta = data; }).catch(() => {});
+    bindDetail();
+    const direct = openId ? openDetail(openId, { preview: initialPreview(openId), metaReady }) : null;
+    if (EMBED) {
+      await metaReady;
+      renderTypes();
+      renderAccount();
+      syncControls();
+      bind();
+      if (direct) await direct;
+      toParent($("detail").open ? "ready" : "gone");
+      return;
+    }
     const firstList = !savedId && !openId && !sp.has("fav") && state.view === "list"
       ? loadList(false, false, metaReady) : null;
     await metaReady;
@@ -3720,7 +3742,6 @@
     syncControls();
     bind();
     setTab(state.view === "map" ? "map" : "list");
-    if (openId) openDetail(openId);  // ссылка на объект: /?open=123
     initHero();
     if (firstList) {
       applyView();
@@ -3739,15 +3760,19 @@
         history.replaceState(null, "", sp.toString() ? `?${sp}` : location.pathname);
       }
     }
-    if (!firstList && !openedSaved && !(sp.has("fav") && me())) refresh();
-    else if (sp.has("fav") && me()) loadFacets();
+    if (!firstList && !openedSaved && !(sp.has("fav") && me())) {
+      if (direct) {
+        const seq = reqSeq;
+        direct.then(() => { if (seq === reqSeq && !favMode) refresh(); });
+      } else refresh();
+    } else if (sp.has("fav") && me()) loadFacets();
     // Ссылки со страницы уведомлений: открыть нужный раздел и убрать служебный параметр из адреса
     // Из админки «Карта»: /?open=ID&geo=none — сразу окно правки точки, после сохранения — следующий объект
-    if (openId && sp.get("place") && me() && me().is_admin) {
+    if (openId && $("detail").open && sp.get("place") && me() && me().is_admin) {
       placeQueue = sp.get("place");
       setTimeout(() => openPlaceEdit(openId), 700);
     }
-    if (openId && sp.get("geo") && me() && me().is_admin) {
+    if (openId && $("detail").open && sp.get("geo") && me() && me().is_admin) {
       geoQueue = sp.get("geo");
       setTimeout(() => openGeoEdit(openId), 700);
     }

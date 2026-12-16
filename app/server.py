@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -24,7 +25,7 @@ from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import (accounts, agent, autolearn, callcheck, bankrates, brain, buyers, clients, dashboard, config, db, districtmap, geo, geocode, hooks, ingest, learning, mailer, notices, parser,
+from . import (accounts, agent, autolearn, callcheck, bankrates, brain, buyers, catalog_cache, clients, dashboard, config, db, districtmap, geo, geocode, hooks, ingest, learning, mailer, notices, parser,
                dup_learning, dupreview, listing_video, market, notify, p0fix, payments, phonegroups, picks, planner, region, reqexport, search, settings, stats, tg, wappi, widgets, worklog)
 from .branding import partner_text
 from .rules import TYPE_LABELS
@@ -304,6 +305,33 @@ def _hero_ssr(request: Request, html_text: str) -> str:
     return html_text
 
 
+def _initial_listing(row, photos):
+    """Public fields already shown in the catalog, for the first paint of a deep link."""
+    from . import thumbs
+
+    fields = ("id", "type", "deal", "source", "area", "land", "rooms", "room_kind", "floor", "floors",
+              "street", "house", "complex", "district", "settlement", "price", "price_m2", "price_doubt",
+              "first_seen", "last_seen", "catalog_migrated", "is_active")
+    preview = {key: row[key] for key in fields}
+    preview.update(title=parser.public_text(partner_text(row["title"])), photos=photos)
+    links = ""
+    if photos:
+        full = photos[0]
+        local_thumb = thumbs.url(full)
+        preview["thumbs"] = [local_thumb] if local_thumb != full else []
+        mobile = local_thumb
+        if match := re.fullmatch(r"https://static\.tildacdn\.com/([^/]+)/([^/?#]+)", mobile):
+            mobile = f"https://optim.tildacdn.com/{match[1]}/-/resize/480x/{match[2]}"
+        if full.startswith(("/photos/", "https://")):
+            if mobile == full:
+                links = f'<link rel="preload" as="image" href="{html.escape(full, quote=True)}" fetchpriority="high">'
+            else:
+                links = (f'<link rel="preload" as="image" href="{html.escape(mobile, quote=True)}" media="(max-width: 640px)" fetchpriority="high">'
+                         f'<link rel="preload" as="image" href="{html.escape(full, quote=True)}" media="(min-width: 641px)" fetchpriority="high">')
+    payload = html.escape(json.dumps(preview, ensure_ascii=False, separators=(",", ":")), quote=True)
+    return f'{links}<meta id="listingInitial" data-listing="{payload}">'
+
+
 def index(request: Request, body: dict | None = None):
     # no-cache: после обновления сайта браузер сразу берёт новую страницу (и новые ?v= у стилей/скриптов)
     headers = {"Cache-Control": "no-cache"}
@@ -332,6 +360,8 @@ def index(request: Request, body: dict | None = None):
         listing_title = partner_text(r["title"])
         title = f"{listing_title} — {_price_text(r['price'], r['deal'])}"
         photos = json.loads(r["photos"] or "[]")
+        if r["is_active"]:
+            html_text = html_text.replace("<!--listing-initial-->", _initial_listing(r, photos), 1)
         # фото из чатов — чужие произведения: в превью ссылки только фото партнёра (фид СТРЕЛ), иначе значок 1+1
         img = photos[0] if photos and r["source"] == "feed" else "/static/og-image.jpg"   # 18.10: превью 1200×630, а не иконка
         if img.startswith("/"):
@@ -484,25 +514,7 @@ _CACHE_BYTES = 24 * 1024 * 1024
 _CACHE_ENTRIES = 256
 CACHE_S = 15
 _computing = tuple(threading.Lock() for _ in range(128))
-_catalog_reads = {}
-_catalog_locks = defaultdict(threading.Lock)
-
-
-def _read_catalog(conn, load):
-    """Общие группы и даты публикации для запросов просмотра каталога."""
-    if conn.in_transaction:
-        return load(conn)
-    name = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
-    if not name:
-        return load(conn)
-    revision = name, db.get_state(conn, "cache_ver", "0")
-    with _catalog_locks[load]:
-        hit = _catalog_reads.get(load)
-        if hit and hit[0] == revision and time.monotonic() - hit[1] < CACHE_S:
-            return hit[2]
-        value = load(conn)
-        _catalog_reads[load] = revision, time.monotonic(), value
-        return value
+_read_catalog = catalog_cache.read
 
 
 def _cache_hit(key):
@@ -645,7 +657,9 @@ def api_listings(request: Request, body: dict | None = None):
         qr.hide_user = hider
         res = search.search(db.get(), qr, now, False, group_offers=request.query_params.get("group_offers") == "1",
                             read=_read_catalog)
-        hooks.annotate(db.get(), res["items"])   # «ниже рынка на N %»
+        from . import offers
+
+        hooks.annotate(db.get(), res["items"], load_groups=lambda: _read_catalog(db.get(), offers.groups))
         if qr.q and not res.pop("number_search", False):   # как поняли фразу из строки поиска — чипами над выдачей
             ph = search.parse_phrase(qr.q, qr.deal)
             res["understood"] = {"chips": ph["chips"], "text": ph["text"], "deal": ph["deal"]}
@@ -853,13 +867,16 @@ def api_listing(request: Request, body: dict | None = None):
         visible = [item for alias, item in reps.items() if alias == item["id"]]
         if len(visible) > 1:
             d["offer_group"] = offers.summary(visible)
+    def load_groups():
+        return _read_catalog(conn, offers.groups)
+
     if group and row["source"] != "own":
-        d["market"] = hooks.offer_market(conn, group, None if row["price_doubt"] else row["price"])
+        d["market"] = hooks.offer_market(conn, group, None if row["price_doubt"] else row["price"], load_groups=load_groups)
         mk = d["market"]
         diff = mk["diff"] if mk and mk["n"] >= hooks.HOT_MIN_N else None
     else:
-        hot_mk = hooks.market_for(conn, d, hooks.HOT_MIN_N) if not row["price_doubt"] else None
-        d["market"] = hot_mk or (hooks.market_for(conn, d) if not row["price_doubt"] else None)
+        hot_mk = hooks.market_for(conn, d, hooks.HOT_MIN_N, load_groups=load_groups) if not row["price_doubt"] else None
+        d["market"] = hot_mk or (hooks.market_for(conn, d, load_groups=load_groups) if not row["price_doubt"] else None)
         diff = row["market_diff"]
     d["hot"] = hooks.is_hot({**d, "price_doubt": row["price_doubt"], "market_diff_raw": diff,
                             "hot_enabled": row["hot_enabled"]})
@@ -3912,4 +3929,15 @@ class _CSP:
         return await self.inner(scope, receive, send2)
 
 
-app = _CSP(Starlette(routes=routes, exception_handlers={404: _not_found, Exception: _server_error}))
+@asynccontextmanager
+async def _lifespan(app):
+    stop = threading.Event()
+    if catalog_cache.directory() is not None:
+        threading.Thread(target=catalog_cache.warm, args=(stop,), name="catalog-cache", daemon=True).start()
+    try:
+        yield
+    finally:
+        stop.set()
+
+
+app = _CSP(Starlette(routes=routes, lifespan=_lifespan, exception_handlers={404: _not_found, Exception: _server_error}))
