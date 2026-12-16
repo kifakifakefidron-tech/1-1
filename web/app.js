@@ -3672,13 +3672,15 @@
     document.cookie = "hh=; max-age=0; path=/";
     $("heroLogin").addEventListener("click", () => openLogin());
     initLive();
-    if (hero.querySelector("[data-ssr]")) return;   // 18.10: цифры уже пришли с сервера — без «докрутки» (страница не прыгает)
+    const counters = [...hero.querySelectorAll("[data-k]")];
+    if (counters.every((b) => b.textContent !== "—")) return;
     try {
       const s = await getJSON("/api/stats");
-      hero.querySelectorAll("[data-k]").forEach((b) => {
+      counters.forEach((b) => {
         const value = s[b.dataset.k];
         b.parentElement.hidden = !value;
-        if (value) countUp(b, value);
+        if (value && b.textContent === "—") countUp(b, value);
+        else b.textContent = num(value || 0);
       });
     } catch { /* без цифр — тоже красиво */ }
   }

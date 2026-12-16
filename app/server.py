@@ -188,28 +188,37 @@ def _price_text(price, deal) -> str:
 
 
 _STATS_TTL = 120
-_stats_mem: tuple[str, float, dict] | None = None
+_stats_mem: dict = {"t": 0.0, "v": None, "revision": None}
 _stats_lock = threading.Lock()
 
 
+def _stats_revision(conn) -> tuple:
+    return config.DB_PATH, db.get_state(conn, "cache_ver", "0")
+
+
 def _stats_snapshot() -> dict:
-    global _stats_mem
     with _stats_lock:
-        revision = db.get_state(db.get(), "cache_ver", "0")
-        hit = _stats_mem
-        if hit and hit[0] == revision and time.monotonic() - hit[1] < _STATS_TTL:
-            return hit[2]
+        revision = _stats_revision(db.get())
+        if (_stats_mem["v"] is not None and _stats_mem["revision"] == revision
+                and time.monotonic() - _stats_mem["t"] < _STATS_TTL):
+            return _stats_mem["v"]
         value = _stats()
-        _stats_mem = revision, time.monotonic(), value
+        _stats_mem.update(revision=revision, t=time.monotonic(), v=value)
         return value
 
 
 def _stats_fast() -> dict:
-    """Главная отвечает сразу. HTML и /api/stats используют один расчёт."""
-    hit = _stats_mem
-    if hit is None or time.monotonic() - hit[1] >= _STATS_TTL:
-        _in_bg("stats_fast", _stats_snapshot)
-    return hit[2] if hit else {}
+    """Цифры объявлений считаются в фоне, запросы и снятые объекты доступны сразу."""
+    try:
+        conn = db.get()
+        revision = _stats_revision(conn)
+        hit = _stats_mem.copy()
+        matches = hit["v"] is not None and hit["revision"] == revision
+        if not matches or time.monotonic() - hit["t"] >= _STATS_TTL:
+            _in_bg("stats_fast", _stats_snapshot)
+        return hit["v"] if matches else _hero_counts(conn, int(time.time()) - 86400)
+    except sqlite3.Error:
+        return {}
 
 
 def _live() -> dict:
@@ -281,7 +290,7 @@ def _hero_ssr(request: Request, html_text: str) -> str:
         if not m:
             continue
         new = (f'<{m[1]}{m[2]}><b data-k="{k}" data-ssr="1">' + f"{v:,}".replace(",", " ") + "</b>" if v
-               else f'<{m[1]}{m[2]} hidden><b data-k="{k}" data-ssr="1">0</b>')
+               else f'<{m[1]}{m[2]} hidden><b data-k="{k}">0</b>')
         html_text = html_text[:m.start()] + new + html_text[m.end():]
     lv = _live_fast()   # 30.10: «онлайн сейчас» сразу в HTML — ряд цифр не прыгает
     if lv:
@@ -954,13 +963,17 @@ def _stats() -> dict:
         "messages_24h": one("SELECT COUNT(*) FROM messages WHERE ts >= ?", day),
         "duplicates_merged": one("SELECT COUNT(*) FROM listing_events WHERE match != 'new'"),
         "districts": one("SELECT COUNT(DISTINCT district) FROM listings WHERE is_active=1 AND district IS NOT NULL"),
-        "requests": one(f"SELECT COUNT(*) FROM buyer_requests WHERE {buyers.PUBLIC_REQUEST}"),
-        # 31.10 (Артём): на первом экране вместо «районов на карте» — сколько неактуальных объектов убрали с сайта:
-        # проданные, под задатком, не присылали 15 дней, удалённые админом. Склеенные повторы и чужие чаты сюда не входят.
-        # 02.11 (Артём): «показывать, сколько убрано за сутки, а не в общем — так же, как новые» (removed_at — триггер trg_removed_v2)
-        "removed": one(f"""SELECT COUNT(*) FROM listings WHERE is_active = 0 AND merged_into IS NULL AND removed_at >= ?
-                           AND COALESCE(hidden_reason, '') NOT IN ({','.join('?' * len(_NOT_REMOVED))})""", day, *_NOT_REMOVED),
+        **_hero_counts(conn, day),
     })
+
+
+def _hero_counts(conn, day: int) -> dict:
+    requests = conn.execute(f"SELECT COUNT(*) FROM buyer_requests WHERE {buyers.PUBLIC_REQUEST}").fetchone()[0]
+    # Склеенные повторы и чужие чаты не входят в число снятых за сутки объектов.
+    removed = conn.execute(f"""SELECT COUNT(*) FROM listings WHERE is_active = 0 AND merged_into IS NULL AND removed_at >= ?
+                              AND COALESCE(hidden_reason, '') NOT IN ({','.join('?' * len(_NOT_REMOVED))})""",
+                           (day, *_NOT_REMOVED)).fetchone()[0]
+    return {"requests": requests, "removed": removed}
 
 
 _NOT_REMOVED = ("dup_same", "dup_repeat", "dup_text", "own_dup", "strely", "strely_photo", "appletv_chat", "chat", "rent_rule", "foreign")
