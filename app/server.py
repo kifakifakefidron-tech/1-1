@@ -657,9 +657,7 @@ def api_listings(request: Request, body: dict | None = None):
         qr.hide_user = hider
         res = search.search(db.get(), qr, now, False, group_offers=request.query_params.get("group_offers") == "1",
                             read=_read_catalog)
-        from . import offers
-
-        hooks.annotate(db.get(), res["items"], load_groups=lambda: _read_catalog(db.get(), offers.groups))
+        hooks.annotate(db.get(), res["items"])   # «ниже рынка на N %»
         if qr.q and not res.pop("number_search", False):   # как поняли фразу из строки поиска — чипами над выдачей
             ph = search.parse_phrase(qr.q, qr.deal)
             res["understood"] = {"chips": ph["chips"], "text": ph["text"], "deal": ph["deal"]}
@@ -867,16 +865,13 @@ def api_listing(request: Request, body: dict | None = None):
         visible = [item for alias, item in reps.items() if alias == item["id"]]
         if len(visible) > 1:
             d["offer_group"] = offers.summary(visible)
-    def load_groups():
-        return _read_catalog(conn, offers.groups)
-
     if group and row["source"] != "own":
-        d["market"] = hooks.offer_market(conn, group, None if row["price_doubt"] else row["price"], load_groups=load_groups)
+        d["market"] = hooks.offer_market(conn, group, None if row["price_doubt"] else row["price"])
         mk = d["market"]
         diff = mk["diff"] if mk and mk["n"] >= hooks.HOT_MIN_N else None
     else:
-        hot_mk = hooks.market_for(conn, d, hooks.HOT_MIN_N, load_groups=load_groups) if not row["price_doubt"] else None
-        d["market"] = hot_mk or (hooks.market_for(conn, d, load_groups=load_groups) if not row["price_doubt"] else None)
+        hot_mk = hooks.market_for(conn, d, hooks.HOT_MIN_N) if not row["price_doubt"] else None
+        d["market"] = hot_mk or (hooks.market_for(conn, d) if not row["price_doubt"] else None)
         diff = row["market_diff"]
     d["hot"] = hooks.is_hot({**d, "price_doubt": row["price_doubt"], "market_diff_raw": diff,
                             "hot_enabled": row["hot_enabled"]})

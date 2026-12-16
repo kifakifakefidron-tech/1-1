@@ -812,7 +812,7 @@ def _grouped_search(conn, qr, order, size, page, now, with_contacts, read):
                 item.update(first_seen=first_seen, catalog_migrated=bool(migrated))
                 if visible:
                     summary = offers.summary(visible, matching)
-                    item["market"] = hooks.offer_market(conn, groups[lid], summary["min_price"], load_groups=lambda: groups)
+                    item["market"] = hooks.offer_market(conn, groups[lid], summary["min_price"])
                     if len(visible) > 1:
                         item["offer_group"] = summary
                 items.append(item)
