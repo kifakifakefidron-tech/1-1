@@ -309,6 +309,13 @@ def index(request: Request, body: dict | None = None):
     oid = _num(request.query_params.get("open"), int)
     ref = re.sub(r"[^\w-]", "", request.query_params.get("ref", ""))[:20]
     html_text = (WEB / "index.html").read_text(encoding="utf-8").replace("{{SITE_URL}}", config.SITE_URL)
+    preload = ""
+    if oid and 0 < oid <= 9_007_199_254_740_991:
+        preload = f"/api/listings/{oid}"
+    elif not request.url.query:
+        preload = "/api/listings?deal=sale&sort=new&page=1&size=32&group_offers=1"
+    link = f'<link rel="preload" href="{html.escape(preload, quote=True)}" as="fetch" crossorigin>' if preload else ""
+    html_text = html_text.replace("<!--preload-catalog-->", link, 1)
     if request.query_params.get("embed") != "1":
         html_text = _hero_ssr(request, html_text)
     if not oid:
