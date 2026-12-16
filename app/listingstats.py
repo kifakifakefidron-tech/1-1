@@ -114,11 +114,13 @@ def summary(conn: sqlite3.Connection, user_id: int) -> dict:
 RECENT_KEEP = 40
 
 
-def remember(conn: sqlite3.Connection, user_id: int, listing_id: int) -> None:
-    """24.10: «Недавно смотрели» — человек открыл объект. База занята — пропускаем (это не главное)."""
+def remember(conn: sqlite3.Connection, user_id: int, listing_id: int, *, viewed_at: int | None = None) -> None:
+    """Добавить объект в «Недавно смотрели»."""
+    ts = int(time.time()) if viewed_at is None else viewed_at
     try:
         conn.execute("""INSERT INTO recent_views (user_id, listing_id, ts) VALUES (?, ?, ?)
-                        ON CONFLICT(user_id, listing_id) DO UPDATE SET ts = excluded.ts""", (user_id, listing_id, int(time.time())))
+                        ON CONFLICT(user_id, listing_id) DO UPDATE SET ts = MAX(recent_views.ts, excluded.ts)""",
+                     (user_id, listing_id, ts))
         conn.execute("""DELETE FROM recent_views WHERE user_id = ? AND listing_id NOT IN
                         (SELECT listing_id FROM recent_views WHERE user_id = ? ORDER BY ts DESC LIMIT ?)""",
                      (user_id, user_id, RECENT_KEEP))

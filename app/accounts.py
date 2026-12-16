@@ -376,25 +376,34 @@ def views_today(conn: sqlite3.Connection, user_id: int) -> int:
                         (user_id, since)).fetchone()[0]
 
 
+def record_phone_view(conn: sqlite3.Connection, user_id: int | None, listing_id: int, ts: int) -> None:
+    try:
+        conn.execute("INSERT INTO phone_views (user_id, listing_id, ts) VALUES (?,?,?)", (user_id, listing_id, ts))
+        conn.commit()
+    except sqlite3.OperationalError:
+        conn.rollback()
+
+
 def open_phones(conn: sqlite3.Connection, user: sqlite3.Row | None, listing_id: int,
-                phones: list[str], limited: bool = True) -> tuple[list[str] | None, str | None]:
+                phones: list[str], limited: bool = True, *, defer_view=None) -> tuple[list[str] | None, str | None]:
     """Отдать телефоны объекта, если можно. (телефоны, причина отказа). limited=False — объект партнёра (фид):
     номер агентства, в суточный лимит не входит."""
     phones = [p for p in phones if p not in optout_set(conn)]
     if not phones:
         return [], None
     uid = user["id"] if user is not None else None
-    if limited and user is not None and not user["is_admin"] and config.PHONE_VIEWS_PER_DAY > 0:
+    metered = user is not None and not user["is_admin"] and config.PHONE_VIEWS_PER_DAY > 0
+    if limited and metered:
         since = int(time.time()) - DAY
         seen = conn.execute("SELECT 1 FROM phone_views WHERE user_id = ? AND listing_id = ? AND ts >= ?",
                             (uid, listing_id, since)).fetchone()
         if not seen and views_today(conn, uid) >= config.PHONE_VIEWS_PER_DAY:
             return None, "limit"
-    try:
-        conn.execute("INSERT INTO phone_views (user_id, listing_id, ts) VALUES (?,?,?)", (uid, listing_id, int(time.time())))
-        conn.commit()
-    except sqlite3.OperationalError:  # база занята — запись в журнал пропускаем, номер всё равно показываем
-        conn.rollback()
+    viewed_at = int(time.time())
+    if defer_view is not None and not metered:
+        defer_view(uid, listing_id, viewed_at)
+    else:
+        record_phone_view(conn, uid, listing_id, viewed_at)
     return phones, None
 
 

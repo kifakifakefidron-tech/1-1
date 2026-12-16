@@ -17,6 +17,7 @@ from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
 
 from starlette.applications import Starlette
+from starlette.background import BackgroundTasks
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -738,9 +739,24 @@ def _gone_reason(row) -> dict:
             "text": f"Его не присылали в чаты {config.STALE_DAYS}+ дней. Скорее всего, продан."}
 
 
+def _record_listing_phone(user_id: int | None, listing_id: int, viewed_at: int) -> None:
+    accounts.record_phone_view(db.get(), user_id, listing_id, viewed_at)
+
+
+def _record_listing_visit(listing_id: int, who: str | None, user_id: int | None, viewed_at: int) -> None:
+    from . import listingstats
+
+    conn = db.get()
+    if who is not None:
+        listingstats.record(conn, listing_id, who)
+    if user_id is not None:
+        listingstats.remember(conn, user_id, listing_id, viewed_at=viewed_at)
+
+
 def api_listing(request: Request, body: dict | None = None):
     from . import applet, offers, properties
     conn = db.get()
+    background = BackgroundTasks()
     lid = int(request.path_params["id"])
     user = current_user(request)
     access = has_access(request, user)
@@ -770,7 +786,10 @@ def api_listing(request: Request, body: dict | None = None):
         d["phones_masked"] = [m for m, p in zip(d["phones_masked"], _raw_phones(conn, lid)) if p not in optout]
     phones = []
     if access and not retired:
-        phones, why = accounts.open_phones(conn, user, lid, d.get("phones") or [], limited=d.get("source") != "feed")
+        phones, why = accounts.open_phones(
+            conn, user, lid, d.get("phones") or [], limited=d.get("source") != "feed",
+            defer_view=lambda uid, listing_id, ts: background.add_task(_record_listing_phone, uid, listing_id, ts),
+        )
         d["phones"] = phones or []
         d["phones_limit"] = why == "limit"
         if d.get("fragment"):
@@ -798,12 +817,8 @@ def api_listing(request: Request, body: dict | None = None):
         own_view = bool(user and conn.execute(
             f"SELECT 1 FROM agent_phones WHERE user_id = ? AND phone IN ({','.join('?' * len(json.loads(row['phones'] or '[]')) or '?')})",
             [user["id"], *(json.loads(row["phones"] or "[]") or [""])]).fetchone())
-        if not own_view:
-            from . import listingstats
-            listingstats.record(conn, lid, _who(request))
-        if user:   # 24.10: «Недавно смотрели» в кабинете
-            from . import listingstats as _ls
-            _ls.remember(conn, user["id"], lid)
+        background.add_task(_record_listing_visit, lid, None if own_view else _who(request),
+                            user["id"] if user else None, int(time.time()))
     if access and phones:   # 19.10: выбор агента (согласие на /agent) — подтверждён ли номер, без имени, без кнопки MAX
         from . import consent
         pf = consent.prefs(conn)
@@ -865,7 +880,7 @@ def api_listing(request: Request, body: dict | None = None):
         d["complaints"] = complaints_list(conn, "c.listing_id = ?", (lid,), 20)
         if row["is_active"] and (merge := dupreview.latest_merge(conn, lid)):
             d["admin_last_merge"] = merge
-    return JSONResponse(d)
+    return JSONResponse(d, background=background)
 
 
 def _raw_phones(conn, lid: int) -> list[str]:
