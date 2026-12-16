@@ -746,6 +746,9 @@
     else $("results").innerHTML = html || (favMode
       ? `<li class="empty"><span class="empty-logo">${LOGO}</span><b>Пока пусто</b>Нажмите ♡ на объекте, чтобы сохранить его сюда.</li>`
       : `<li class="empty"><span class="empty-logo">${LOGO}</span><b>Ничего не нашлось</b>Попробуйте убрать часть фильтров или изменить запрос.</li>`);
+    if (!append && !favMode && !$("results").dataset.firstRenderMs) {
+      $("results").dataset.firstRenderMs = String(Math.round(performance.now()));
+    }
     $("loadMore").hidden = state.view !== "list" || data.page >= data.pages || !!data.guest_limit;
     // 18.10 (приёмка п. 8): гость долистал 5 страниц — дальше после входа
     const cta = $("guestMore");
