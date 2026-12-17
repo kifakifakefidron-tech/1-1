@@ -314,7 +314,17 @@ def _small_listing_photo(url: str) -> str:
     return preview
 
 
-def _initial_listing(row, photos):
+def _initial_price(price, deal, uncertain) -> str:
+    if uncertain:
+        return "Цена уточняется"
+    if price is None:
+        return "Цена не указана"
+    if deal != "rent" and price < 1_000_000:
+        return f"{price:,} ₽".replace(",", " ")
+    return _price_text(price, deal)
+
+
+def _initial_listing(row, photos) -> tuple[str, str]:
     """Public fields already shown in the catalog, for the first paint of a deep link."""
     fields = ("id", "type", "deal", "source", "area", "land", "rooms", "room_kind", "floor", "floors",
               "street", "house", "complex", "district", "settlement", "price", "price_m2", "price_doubt",
@@ -322,6 +332,7 @@ def _initial_listing(row, photos):
     preview = {key: row[key] for key in fields}
     preview.update(title=parser.public_text(partner_text(row["title"])), photos=photos)
     links = ""
+    cover = ""
     if photos:
         full = photos[0]
         mobile = _small_listing_photo(full)
@@ -332,8 +343,40 @@ def _initial_listing(row, photos):
             else:
                 links = (f'<link rel="preload" as="image" href="{html.escape(mobile, quote=True)}" media="(max-width: 640px)" fetchpriority="high">'
                          f'<link rel="preload" as="image" href="{html.escape(full, quote=True)}" media="(min-width: 641px)" fetchpriority="high">')
+            full_url = html.escape(full, quote=True)
+            mobile_url = html.escape(mobile, quote=True)
+            title = html.escape(preview["title"])
+            source = f'<source media="(max-width: 640px)" srcset="{mobile_url}">' if mobile != full else ""
+            cover = (f'<div class="dv-hero"><div class="dv-gal-wrap"><div class="dv-gal one">'
+                     f'<a href="{full_url}" aria-label="Открыть фото"><picture>{source}'
+                     f'<img src="{full_url}" alt="{title}" fetchpriority="high" decoding="async">'
+                     '</picture></a></div></div></div>')
     payload = html.escape(json.dumps(preview, ensure_ascii=False, separators=(",", ":")), quote=True)
-    return f'{links}<meta id="listingInitial" data-listing="{payload}">'
+    panel = _listing_preview_panel(preview, cover)
+    return f'{links}<meta id="listingInitial" data-listing="{payload}">', panel
+
+
+def _listing_preview_panel(listing, cover: str) -> str:
+    esc = html.escape
+    title = listing["title"]
+    street = ", ".join(str(value) for value in (listing["street"], listing["house"]) if value)
+    place = " · ".join(value for value in (listing["complex"], listing["district"], street) if value)
+    price = _initial_price(listing["price"], listing["deal"], listing["price_doubt"])
+    floor = listing["floor"]
+    floors = listing["floors"]
+    facts = (
+        ("Комнаты", "Студия" if listing["rooms"] == 0 else listing["rooms"]),
+        ("Площадь", f'{listing["area"]:g} м²'.replace(".", ",") if listing["area"] else None),
+        ("Этаж", f"{floor}/{floors}" if floor and floors else floor),
+    )
+    tiles = "".join(f'<div class="dv-tile"><small>{label}</small><b>{esc(str(value))}</b></div>'
+                    for label, value in facts if value is not None)
+    address = f'<p class="dv-subt">{esc(place)}</p>' if place else ""
+    return (f'{cover}<div class="dv dv3"><div class="dv-head">'
+            f'<p class="dv-eyebrow" id="dTitle">{esc(title)}</p>'
+            f'<div class="dv-price"><b class="dv-big sm">{esc(price)}</b></div>{address}</div>'
+            f'<div class="dv-tiles">{tiles}</div>'
+            '<p class="dv-vague" role="status">Загружаем детали объекта…</p></div>')
 
 
 def _catalog_first_cards(items) -> str:
@@ -348,14 +391,7 @@ def _catalog_first_cards(items) -> str:
         lid = preferred["id"] if preferred else item["id"]
         price = group["min_price"] if group else item["price"]
         price_doubt = item.get("price_doubt") and (not group or price is None)
-        if price_doubt:
-            label = "Цена уточняется"
-        elif price is None:
-            label = "Цена не указана"
-        elif item["deal"] != "rent" and price < 1_000_000:
-            label = f"{price:,} ₽".replace(",", " ")
-        else:
-            label = _price_text(price, item["deal"])
+        label = _initial_price(price, item["deal"], price_doubt)
         if group and group["price_range"] and price is not None:
             label = "от " + label
         photos = item.get("photos") or ()
@@ -414,7 +450,10 @@ def index(request: Request, body: dict | None = None):
         title = f"{listing_title} — {_price_text(r['price'], r['deal'])}"
         photos = json.loads(r["photos"] or "[]")
         if r["is_active"]:
-            html_text = html_text.replace("<!--listing-initial-->", _initial_listing(r, photos), 1)
+            initial_meta, initial_panel = _initial_listing(r, photos)
+            html_text = (html_text.replace("<!--listing-initial-->", initial_meta, 1)
+                         .replace('id="detail" class="detail"', 'id="detail" class="detail" open data-detail-preview', 1)
+                         .replace("<!--detail-initial-body-->", initial_panel, 1))
         # фото из чатов — чужие произведения: в превью ссылки только фото партнёра (фид СТРЕЛ), иначе значок 1+1
         img = photos[0] if photos and r["source"] == "feed" else "/static/og-image.jpg"   # 18.10: превью 1200×630, а не иконка
         if img.startswith("/"):

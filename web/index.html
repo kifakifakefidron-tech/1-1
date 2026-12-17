@@ -27,6 +27,11 @@
 <link rel="preload" href="/api/meta" as="fetch" crossorigin>
 <!--preload-catalog-->
 <!--listing-initial-->
+<style>
+  #detail[data-detail-preview] { position: fixed; inset: 0; margin: auto; z-index: 50; box-shadow: 0 0 0 100vmax rgba(0, 20, 20, .6); }
+  [data-detail-preview-close], #detail[data-detail-preview] .d-tools button { display: none; }
+  #detail[data-detail-preview] [data-detail-preview-close] { display: grid; place-items: center; }
+</style>
 <link rel="stylesheet" href="/static/vendor/fonts/fonts.css?v=1">
 <link rel="stylesheet" href="/static/style.css?v=29">
 <link rel="stylesheet" href="/static/motion.css?v=36">
@@ -41,7 +46,7 @@
 <script defer src="/static/bell.js?v=8"></script>
 <script defer src="/static/lightbox.js?v=4"></script>
 <script defer src="/static/drive-links.js?v=1"></script>
-<script defer src="/static/app.js?v=192"></script>
+<script defer src="/static/app.js?v=193"></script>
 <script defer src="/static/agent.js?v=11"></script>
 </head>
 <body>
@@ -306,6 +311,7 @@
     <button type="button" class="d-back" id="detailBack" hidden aria-label="Назад к предыдущему объекту">← Назад</button>
     <button type="button" class="fav-btn d-iconbtn" id="detailFav" data-fav="" aria-label="В избранное"></button>
     <button class="close" id="closeDetail" aria-label="Закрыть">✕</button>
+    <a class="close" data-detail-preview-close href="/" aria-label="Закрыть">✕</a>
   </div>
   <nav class="detail-offers" id="detailOffers" aria-label="Предложения по объекту" data-no-swipe hidden>
     <div class="offer-board-head">
@@ -318,7 +324,7 @@
     </div>
     <div class="offer-nav-prices" role="group" aria-label="Выбрать предложение"></div>
   </nav>
-  <div id="detailBody"></div>
+  <div id="detailBody"><!--detail-initial-body--></div>
 </dialog>
 
 <dialog id="cmpDlg" class="small-dlg cmp-dlg" aria-labelledby="cmpTitle">

@@ -2609,6 +2609,10 @@
   async function openDetail(id, opts = {}) {
     const dlg = $("detail");
     const body = $("detailBody");
+    if (dlg.hasAttribute("data-detail-preview")) {
+      dlg.removeAttribute("open");
+      dlg.removeAttribute("data-detail-preview");
+    }
     const request = ++detailRequest;
     if (opts.push && openedId && dlg.open && openedId !== id) {
       detailStack.push({ id: openedId, top: dlg.scrollTop, similar: opts.similar });
