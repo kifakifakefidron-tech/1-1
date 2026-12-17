@@ -51,6 +51,29 @@
 </head>
 <body>
 <svg class="flame-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs><linearGradient id="flameFire" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#d9541e"/><stop offset="1" stop-color="#f6b36b"/></linearGradient></defs></svg>
+<!-- Окно по прямой ссылке должно попасть в первые части HTML. -->
+<dialog id="detail" class="detail" aria-labelledby="dTitle">
+  <span class="grab" aria-hidden="true"></span>
+  <div class="d-tools">
+    <button type="button" class="d-back" id="detailBack" hidden aria-label="Назад к предыдущему объекту">← Назад</button>
+    <button type="button" class="fav-btn d-iconbtn" id="detailFav" data-fav="" aria-label="В избранное"></button>
+    <button class="close" id="closeDetail" aria-label="Закрыть">✕</button>
+    <a class="close" data-detail-preview-close href="/" aria-label="Закрыть">✕</a>
+  </div>
+  <nav class="detail-offers" id="detailOffers" aria-label="Предложения по объекту" data-no-swipe hidden>
+    <div class="offer-board-head">
+      <button type="button" class="offer-arrow prev" data-offer-step="-1" aria-label="Предыдущее предложение"></button>
+      <div class="offer-board-title">
+        <b class="offer-count" aria-live="polite"></b>
+        <span class="offer-status"></span>
+      </div>
+      <button type="button" class="offer-arrow next" data-offer-step="1" aria-label="Следующее предложение"></button>
+    </div>
+    <div class="offer-nav-prices" role="group" aria-label="Выбрать предложение"></div>
+  </nav>
+  <div id="detailBody"><!--detail-initial-body--></div>
+</dialog>
+
 <header class="nav" id="nav">
   <div class="nav-in">
     <a class="brand" href="/" id="brand" aria-label="1+1 — на главную">
@@ -304,28 +327,6 @@
   <a href="/contacts">Контакты и реквизиты</a>
   <a id="optoutLink" href="/agent">Агентам: ваш номер на 1+1 — подтвердить или убрать</a>
 </footer>
-
-<dialog id="detail" class="detail" aria-labelledby="dTitle">
-  <span class="grab" aria-hidden="true"></span>
-  <div class="d-tools">
-    <button type="button" class="d-back" id="detailBack" hidden aria-label="Назад к предыдущему объекту">← Назад</button>
-    <button type="button" class="fav-btn d-iconbtn" id="detailFav" data-fav="" aria-label="В избранное"></button>
-    <button class="close" id="closeDetail" aria-label="Закрыть">✕</button>
-    <a class="close" data-detail-preview-close href="/" aria-label="Закрыть">✕</a>
-  </div>
-  <nav class="detail-offers" id="detailOffers" aria-label="Предложения по объекту" data-no-swipe hidden>
-    <div class="offer-board-head">
-      <button type="button" class="offer-arrow prev" data-offer-step="-1" aria-label="Предыдущее предложение"></button>
-      <div class="offer-board-title">
-        <b class="offer-count" aria-live="polite"></b>
-        <span class="offer-status"></span>
-      </div>
-      <button type="button" class="offer-arrow next" data-offer-step="1" aria-label="Следующее предложение"></button>
-    </div>
-    <div class="offer-nav-prices" role="group" aria-label="Выбрать предложение"></div>
-  </nav>
-  <div id="detailBody"><!--detail-initial-body--></div>
-</dialog>
 
 <dialog id="cmpDlg" class="small-dlg cmp-dlg" aria-labelledby="cmpTitle">
   <span class="grab" aria-hidden="true"></span>
