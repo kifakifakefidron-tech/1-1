@@ -1,11 +1,23 @@
+{
+	servers :443 {
+		# На хосте проброшен только TCP 443.
+		protocols h1 h2
+	}
+}
+
 # Caddy сам получает и продлевает HTTPS-сертификат для адреса из SITE_DOMAIN (.env)
 {$SITE_DOMAIN} {
-	encode zstd gzip
+	# Gzip отдаёт первые части HTML декодеру раньше на медленном соединении.
+	@indexPage path /
+	encode @indexPage gzip
+	@otherPaths not path /
+	encode @otherPaths zstd gzip
 
 	# Защита в браузере: только HTTPS, файлы не «угадываются» по содержимому, сайт нельзя встроить
 	# в чужую страницу (свои окна объектов — можно), чужим сайтам не уходит полный адрес страницы.
 	header {
 		Strict-Transport-Security "max-age=31536000"
+		Alt-Svc "clear"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "SAMEORIGIN"
 		Referrer-Policy "strict-origin-when-cross-origin"
@@ -57,6 +69,7 @@
 	encode zstd gzip
 	header {
 		Strict-Transport-Security "max-age=31536000"
+		Alt-Svc "clear"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
