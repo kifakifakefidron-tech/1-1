@@ -3715,11 +3715,11 @@
       const compare = e.target.closest("[data-cmp]");
       if (compare) { e.stopPropagation(); toggleCompare(Number(compare.dataset.cmp)); return; }
       if (e.target.closest("[data-fav], .plan-btn")) return;
-      const li = e.target.closest(".item");
+      const li = e.target.closest(".item[data-id]");
       if (li) openSearchCard(Number(li.dataset.id));
     });
     $("results").addEventListener("keydown", (e) => {
-      const li = e.target.closest(".item");
+      const li = e.target.closest(".item[data-id]");
       if (li && li === e.target && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSearchCard(Number(li.dataset.id)); }
     });
   }

@@ -340,22 +340,34 @@ def _catalog_first_cards(items) -> str:
     """Give browsers real, linked cards while the full catalog script is loading."""
     esc = html.escape
     cards = []
-    for item in items[:4]:
+    for index, item in enumerate(items[:4]):
         group = item.get("offer_group")
         offers = group["offers"] if group else ()
         preferred = next((offer for offer in offers if offer["site"]), None)
         preferred = preferred or next((offer for offer in offers if offer["matches"]), None)
         lid = preferred["id"] if preferred else item["id"]
         price = group["min_price"] if group else item["price"]
-        label = _price_text(price, item["deal"]) if price is not None or not item.get("price_doubt") else "Цена уточняется"
+        price_doubt = item.get("price_doubt") and (not group or price is None)
+        if price_doubt:
+            label = "Цена уточняется"
+        elif price is None:
+            label = "Цена не указана"
+        elif item["deal"] != "rent" and price < 1_000_000:
+            label = f"{price:,} ₽".replace(",", " ")
+        else:
+            label = _price_text(price, item["deal"])
         if group and group["price_range"] and price is not None:
             label = "от " + label
         photos = item.get("photos") or ()
         photo = _small_listing_photo(photos[0]) if photos else ""
         title = esc(item["title"])
-        image = (f'<div class="item-photo"><img src="{esc(photo, quote=True)}" alt="{title}" loading="lazy" decoding="async"></div>'
-                 if photo.startswith(("/photos/", "https://")) else '<div class="item-photo none"><span>Фото у агента</span></div>')
-        street = ", ".join(value for value in (item.get("street"), item.get("house")) if value)
+        if photo.startswith(("/photos/", "https://")):
+            loading = 'fetchpriority="high"' if index == 0 else 'loading="lazy"'
+            image = (f'<div class="item-photo"><img class="loaded" src="{esc(photo, quote=True)}" '
+                     f'alt="{title}" {loading} decoding="async"></div>')
+        else:
+            image = '<div class="item-photo none"><span>Фото у агента</span></div>'
+        street = ", ".join(str(value) for value in (item.get("street"), item.get("house")) if value)
         address = " · ".join(value for value in (item.get("complex") or item.get("district"), street) if value)
         place = f'<div class="item-place">{esc(address)}</div>' if address else ""
         cards.append(f'<li class="item has-photo" data-ssr-card>{image}'
