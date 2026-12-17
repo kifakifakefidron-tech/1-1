@@ -305,10 +305,17 @@ def _hero_ssr(request: Request, html_text: str) -> str:
     return html_text
 
 
-def _initial_listing(row, photos):
-    """Public fields already shown in the catalog, for the first paint of a deep link."""
+def _small_listing_photo(url: str) -> str:
     from . import thumbs
 
+    preview = thumbs.url(url)
+    if match := re.fullmatch(r"https://static\.tildacdn\.com/([^/]+)/([^/?#]+)", preview):
+        return f"https://optim.tildacdn.com/{match[1]}/-/resize/480x/{match[2]}"
+    return preview
+
+
+def _initial_listing(row, photos):
+    """Public fields already shown in the catalog, for the first paint of a deep link."""
     fields = ("id", "type", "deal", "source", "area", "land", "rooms", "room_kind", "floor", "floors",
               "street", "house", "complex", "district", "settlement", "price", "price_m2", "price_doubt",
               "first_seen", "last_seen", "catalog_migrated", "is_active")
@@ -317,11 +324,8 @@ def _initial_listing(row, photos):
     links = ""
     if photos:
         full = photos[0]
-        local_thumb = thumbs.url(full)
-        preview["thumbs"] = [local_thumb] if local_thumb != full else []
-        mobile = local_thumb
-        if match := re.fullmatch(r"https://static\.tildacdn\.com/([^/]+)/([^/?#]+)", mobile):
-            mobile = f"https://optim.tildacdn.com/{match[1]}/-/resize/480x/{match[2]}"
+        mobile = _small_listing_photo(full)
+        preview["thumbs"] = [mobile] if mobile != full else []
         if full.startswith(("/photos/", "https://")):
             if mobile == full:
                 links = f'<link rel="preload" as="image" href="{html.escape(full, quote=True)}" fetchpriority="high">'
@@ -330,6 +334,35 @@ def _initial_listing(row, photos):
                          f'<link rel="preload" as="image" href="{html.escape(full, quote=True)}" media="(min-width: 641px)" fetchpriority="high">')
     payload = html.escape(json.dumps(preview, ensure_ascii=False, separators=(",", ":")), quote=True)
     return f'{links}<meta id="listingInitial" data-listing="{payload}">'
+
+
+def _catalog_first_cards(items) -> str:
+    """Give browsers real, linked cards while the full catalog script is loading."""
+    esc = html.escape
+    cards = []
+    for item in items[:4]:
+        group = item.get("offer_group")
+        offers = group["offers"] if group else ()
+        preferred = next((offer for offer in offers if offer["site"]), None)
+        preferred = preferred or next((offer for offer in offers if offer["matches"]), None)
+        lid = preferred["id"] if preferred else item["id"]
+        price = group["min_price"] if group else item["price"]
+        label = _price_text(price, item["deal"]) if price is not None or not item.get("price_doubt") else "Цена уточняется"
+        if group and group["price_range"] and price is not None:
+            label = "от " + label
+        photos = item.get("photos") or ()
+        photo = _small_listing_photo(photos[0]) if photos else ""
+        title = esc(item["title"])
+        image = (f'<div class="item-photo"><img src="{esc(photo, quote=True)}" alt="{title}" loading="lazy" decoding="async"></div>'
+                 if photo.startswith(("/photos/", "https://")) else '<div class="item-photo none"><span>Фото у агента</span></div>')
+        street = ", ".join(value for value in (item.get("street"), item.get("house")) if value)
+        address = " · ".join(value for value in (item.get("complex") or item.get("district"), street) if value)
+        place = f'<div class="item-place">{esc(address)}</div>' if address else ""
+        cards.append(f'<li class="item has-photo" data-ssr-card>{image}'
+                     f'<div class="item-price"><div class="price">{esc(label)}</div></div>'
+                     f'<div class="item-title">{title}</div>{place}'
+                     f'<a class="pill item-open" href="/?open={int(lid)}">Открыть объект</a></li>')
+    return "".join(cards)
 
 
 def index(request: Request, body: dict | None = None):
@@ -347,6 +380,7 @@ def index(request: Request, body: dict | None = None):
             preload = f"/api/listings?{catalog_cache.FIRST_PAGE_QUERY}"
         else:
             payload = json.dumps(initial, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+            html_text = html_text.replace("<!--catalog-first-cards-->", _catalog_first_cards(initial["items"]), 1)
             html_text = html_text.replace("<!--catalog-initial-->",
                                           f'<script type="application/json" id="catalogInitial">{payload}</script>', 1)
             headers["Cache-Control"] = "private, no-cache"
