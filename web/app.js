@@ -32,6 +32,8 @@
   let activeSaved = 0;      // открыт сохранённый поиск
   let hitSince = 0;         // из уведомления: выделить объекты, появившиеся после этого времени
   let meta = { types: {}, access: false, access_required: false };
+  let initialMeta = null;
+  let accountLoading = true;
   let page = 1;
   let reqSeq = 0;
   let map = null, cluster = null;
@@ -588,6 +590,26 @@
     </button>`;
   }
 
+  function catalogClientButton(id) {
+    return `<button type="button" class="cmp-btn cli-btn" data-client-open="${id}" title="Клиенту: в подборку клиента" aria-label="Клиенту">${ic("users")}</button>`;
+  }
+
+  function syncCatalogAccount() {
+    const u = me();
+    const ids = new Set(u?.favorites || []);
+    $("results").querySelectorAll(".item[data-id]").forEach((card) => {
+      const id = Number(card.dataset.id);
+      const button = card.querySelector(".fav-btn");
+      const favorite = ids.has(id);
+      button.disabled = false;
+      button.classList.toggle("on", favorite);
+      button.setAttribute("aria-label", favorite ? "Убрать из избранного" : "В избранное");
+      if (u?.access && !card.querySelector(".cli-btn")) {
+        card.querySelector("[data-cmp]").insertAdjacentHTML("beforebegin", catalogClientButton(id));
+      }
+    });
+  }
+
   function itemHTML(o) {
     const group = favMode ? null : o.offer_group;
     const hit = hitSince && publishedAfter(o, hitSince);   // новое в этом поиске — выделяем один раз
@@ -612,7 +634,7 @@
       : o.hot ? `<span class="hot-ribbon" aria-label="Горячее предложение">${FLAME}Горячее</span>` : "";
     return `<li class="item has-photo${hit ? " hit" : ""}${o.hot ? " hot" : ""}" tabindex="0" data-id="${o.id}">
       ${photo.replace('<div class="item-photo', `<div class="item-photo${o.hot ? " has-rib" : ""}`).replace(/(<div class="item-photo[^>]*>)/, `$1${hotRib}`)}
-      <button type="button" class="fav-btn${fav ? " on" : ""}" data-fav="${o.id}" aria-label="${fav ? "Убрать из избранного" : "В избранное"}">${HEART}</button>
+      <button type="button" class="fav-btn${fav ? " on" : ""}" data-fav="${o.id}"${accountLoading ? " disabled" : ""} aria-label="${fav ? "Убрать из избранного" : "В избранное"}">${HEART}</button>
       ${headline(o) ? `<h3 class="item-head">${esc(headline(o))}</h3>` : ""}
       <div class="item-price"><div class="price">${esc(priceLabel)}</div>${o.price_doubt ? "" : m2}</div>
       ${ownPrice && !o.market ? hotHTML(o) : ""}
@@ -623,7 +645,7 @@
       <div class="item-foot">
         <div class="item-meta" title="Когда объект появился и когда его обновили"><span class="on-sale">${esc(o.catalog_migrated ? "В каталоге 1+1" : onSite(daysOnSale(o)))}</span> · ${esc(updated(o.last_seen))}</div>
         ${favMode ? `<a class="plan-btn" href="/planner?add=show&listing=${o.id}" title="Запланировать показ или звонок" aria-label="Запланировать">📅</a>` : ""}
-        ${me()?.access ? `<button type="button" class="cmp-btn cli-btn" data-client-open="${o.id}" title="Клиенту: в подборку клиента" aria-label="Клиенту">${ic("users")}</button>` : ""}
+        ${me()?.access ? catalogClientButton(o.id) : ""}
         <button type="button" class="cmp-btn${cmp.includes(o.id) ? " on" : ""}" data-cmp="${o.id}" title="Сравнить" aria-label="Добавить к сравнению">⚖</button>
       </div>
       ${favMode ? "" : openObjectButton(group)}
@@ -687,7 +709,7 @@
     $("q").value = state.q;
     refresh();
   });
-  async function loadList(append = false, keepFav = false, metaReady) {
+  async function loadList(append = false, keepFav = false, initial) {
     const seq = append ? reqSeq : ++reqSeq;
     if (!append) {
       page = 1;
@@ -706,8 +728,7 @@
         const items = favStatus ? favItems.filter((o) => (favStatus === "none" ? !o.status : o.status === favStatus)) : favItems;
         data = { total: items.length, page: 1, pages: 1, items };
       } else {
-        data = await readLatest("list", `/api/listings?${apiParams({ page, size: PAGE_SIZE, group_offers: 1 })}`);
-        if (metaReady) await metaReady;
+        data = initial || await readLatest("list", `/api/listings?${apiParams({ page, size: PAGE_SIZE, group_offers: 1 })}`);
       }
     } catch (error) {
       if (seq === reqSeq && error.name !== "AbortError") {
@@ -2408,7 +2429,7 @@
     const item = known.get(id);
     const group = favMode ? null : item?.offer_group;
     const preferred = group?.offers.find((offer) => offer.site) || group?.offers.find((offer) => offer.matches);
-    openDetail(preferred?.id || id, { group, deal: item?.deal, fromSearch: !favMode });
+    openDetail(preferred?.id || id, { group, deal: item?.deal, fromSearch: !favMode, metaReady: initialMeta });
   }
 
   function renderDetailOffers(deal) {
@@ -3460,28 +3481,6 @@
       openPicks(pickFor);
     });
 
-    $("results").addEventListener("click", (e) => {
-      const step = e.target.closest("[data-ph-step]");
-      if (step) {   // листаем фото прямо в карточке
-        const box = step.closest(".item-photo"), o = known.get(Number(step.closest(".item").dataset.id));
-        const list = (o && o.photos) || [];
-        const i = (Number(box.dataset.ph) + Number(step.dataset.phStep) + list.length) % list.length;
-        box.dataset.ph = i;
-        const img = box.querySelector("img");
-        img.classList.remove("loaded");
-        img.dataset.full = list[i];
-        img.src = pic(o, i);
-        box.querySelector(".ph-count").textContent = `${i + 1} / ${list.length}`;
-        return;
-      }
-      if (e.target.closest("[data-fav], [data-cmp], .plan-btn")) return;
-      const li = e.target.closest(".item");
-      if (li) openSearchCard(Number(li.dataset.id));
-    });
-    $("results").addEventListener("keydown", (e) => {
-      const li = e.target.closest(".item");
-      if (li && li === e.target && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSearchCard(Number(li.dataset.id)); }
-    });
 
 
     $("geoSave").addEventListener("click", () => {
@@ -3698,6 +3697,45 @@
     });
   }
 
+  function bindCatalogCards() {
+    $("results").addEventListener("click", (e) => {
+      const step = e.target.closest("[data-ph-step]");
+      if (step) {   // листаем фото прямо в карточке
+        const box = step.closest(".item-photo"), o = known.get(Number(step.closest(".item").dataset.id));
+        const list = (o && o.photos) || [];
+        const i = (Number(box.dataset.ph) + Number(step.dataset.phStep) + list.length) % list.length;
+        box.dataset.ph = i;
+        const img = box.querySelector("img");
+        img.classList.remove("loaded");
+        img.dataset.full = list[i];
+        img.src = pic(o, i);
+        box.querySelector(".ph-count").textContent = `${i + 1} / ${list.length}`;
+        return;
+      }
+      const compare = e.target.closest("[data-cmp]");
+      if (compare) { e.stopPropagation(); toggleCompare(Number(compare.dataset.cmp)); return; }
+      if (e.target.closest("[data-fav], .plan-btn")) return;
+      const li = e.target.closest(".item");
+      if (li) openSearchCard(Number(li.dataset.id));
+    });
+    $("results").addEventListener("keydown", (e) => {
+      const li = e.target.closest(".item");
+      if (li && li === e.target && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openSearchCard(Number(li.dataset.id)); }
+    });
+  }
+
+  function initialCatalog() {
+    if (location.search) return null;
+    const element = $("catalogInitial");
+    if (!element) return null;
+    try {
+      const data = JSON.parse(element.textContent);
+      return Array.isArray(data.items) && Math.abs(Date.now() / 1000 - data.now) < 30 ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
   function initialPreview(id) {
     const payload = $("listingInitial")?.dataset.listing;
     if (!payload) return null;
@@ -3715,11 +3753,13 @@
     const sp = new URLSearchParams(location.search);
     const savedId = Number(sp.get("saved"));
     const openId = Number(sp.get("open"));
-    const metaReady = getJSON("/api/meta").then((data) => { meta = data; }).catch(() => {});
+    const metaReady = initialMeta = getJSON("/api/meta").then((data) => { meta = data; }).catch(() => {});
     bindDetail();
+    bindCatalogCards();
     const direct = openId ? openDetail(openId, { preview: initialPreview(openId), metaReady }) : null;
     if (EMBED) {
       await metaReady;
+      accountLoading = false;
       renderTypes();
       renderAccount();
       syncControls();
@@ -3729,10 +3769,12 @@
       return;
     }
     const firstList = !savedId && !openId && !sp.has("fav") && state.view === "list"
-      ? loadList(false, false, metaReady) : null;
+      ? loadList(false, false, initialCatalog()) : null;
     await metaReady;
+    accountLoading = false;
     renderTypes();
     renderAccount();
+    syncCatalogAccount();
     if (state.areaMin || state.areaMax || state.landMin || state.landMax || state.notFirst || state.notLast
         || state.fresh || state.repair || state.photo || state.districts.length || state.complexes.length) {
       $("more").hidden = false;

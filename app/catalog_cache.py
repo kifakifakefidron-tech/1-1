@@ -19,8 +19,23 @@ except ImportError:  # Windows development uses the same process-local cache.
     fcntl = None
 
 TTL = 15
+FIRST_PAGE_SIZE = 32
+FIRST_PAGE_QUERY = f"deal=sale&sort=new&page=1&size={FIRST_PAGE_SIZE}&group_offers=1"
 _MAX_BYTES = 16 * 1024 * 1024
-_LOADERS = (offers.groups, offers.archived_publications, offers.repeat_publications)
+
+
+def first_page(conn):
+    from . import hooks, search
+
+    now = int(time.time())
+    query = search.Query(deal="sale", size=FIRST_PAGE_SIZE)
+    data = search.search(conn, query, now, False, group_offers=True, read=read)
+    hooks.annotate(conn, data["items"])
+    data["now"] = now
+    return data
+
+
+_LOADERS = (offers.groups, offers.archived_publications, offers.repeat_publications, first_page)
 _locks = {load: threading.Lock() for load in _LOADERS}
 _memory = {}
 log = logging.getLogger(__name__)
@@ -58,12 +73,16 @@ def _locked(path, *, blocking=True):
 
 
 def _pack(load, data):
+    if load is first_page:
+        return data
     if load is offers.groups:
         return [group for lid, group in data.items() if group[0]["id"] == lid]
     return list(data.items())
 
 
 def _unpack(load, rows):
+    if load is first_page:
+        return rows
     if load is not offers.groups:
         return {lid: tuple(publication) for lid, publication in rows}
     result = {}
@@ -116,14 +135,40 @@ def _read_file(path, revision, load, conn, max_age):
         return hit
 
 
-def read(conn, load, *, max_age=TTL):
-    if conn.in_transaction or load not in _locks:
-        return load(conn)
+def _identity(conn):
+    if conn.in_transaction:
+        return None
     name = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
     if not name:
-        return load(conn)
+        return None
     version = db.get_state(conn, "cache_ver", "0")
-    revision = f"{name}|{version}"
+    return name, f"{name}|{version}"
+
+
+def _path(cache_dir, name, load):
+    digest = sha256(name.encode()).hexdigest()[:16]
+    return cache_dir / f"{digest}-{load.__name__}.json"
+
+
+def prepared_first_page(conn):
+    """Use a ready snapshot without waiting for a calculation in the HTML handler."""
+    identity = _identity(conn)
+    if identity is None:
+        return None
+    name, revision = identity
+    hit = _memory.get(first_page)
+    if hit and hit[0] == revision and time.monotonic() - hit[1] < TTL:
+        return hit[2]
+    cache_dir = directory()
+    hit = _get(_path(cache_dir, name, first_page), revision, first_page, TTL) if cache_dir else None
+    return hit[2] if hit else None
+
+
+def read(conn, load, *, max_age=TTL):
+    identity = _identity(conn) if load in _locks else None
+    if identity is None:
+        return load(conn)
+    name, revision = identity
     hit = _memory.get(load)
     if hit and hit[0] == revision and time.monotonic() - hit[1] < max_age:
         return hit[2]
@@ -136,9 +181,7 @@ def read(conn, load, *, max_age=TTL):
             value = load(conn)
             hit = revision, time.monotonic(), value
         else:
-            digest = sha256(name.encode()).hexdigest()[:16]
-            path = cache_dir / f"{digest}-{load.__name__}.json"
-            hit = _read_file(path, revision, load, conn, max_age)
+            hit = _read_file(_path(cache_dir, name, load), revision, load, conn, max_age)
         _memory[load] = hit
         return hit[2]
 

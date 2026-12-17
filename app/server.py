@@ -342,7 +342,14 @@ def index(request: Request, body: dict | None = None):
     if oid and 0 < oid <= 9_007_199_254_740_991:
         preload = f"/api/listings/{oid}"
     elif not request.url.query:
-        preload = "/api/listings?deal=sale&sort=new&page=1&size=32&group_offers=1"
+        initial = _initial_catalog(request)
+        if initial is None:
+            preload = f"/api/listings?{catalog_cache.FIRST_PAGE_QUERY}"
+        else:
+            payload = json.dumps(initial, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+            html_text = html_text.replace("<!--catalog-initial-->",
+                                          f'<script type="application/json" id="catalogInitial">{payload}</script>', 1)
+            headers["Cache-Control"] = "private, no-cache"
     link = f'<link rel="preload" href="{html.escape(preload, quote=True)}" as="fetch" crossorigin>' if preload else ""
     html_text = html_text.replace("<!--preload-catalog-->", link, 1)
     if request.query_params.get("embed") != "1":
@@ -606,15 +613,15 @@ def _bump_cache() -> None:
         pass
 
 
-def _hider(request: Request) -> int | None:
-    """Кто смотрит, если он что-то скрыл для себя (тогда ответ свой, без общего кэша)."""
-    tok = request.cookies.get(SESSION)
-    if not tok:
-        return None
-    user = current_user(request)
+def _hidden_owner(user) -> int | None:
     if user and db.get().execute("SELECT 1 FROM hidden_listings WHERE user_id = ? LIMIT 1", (user["id"],)).fetchone():
         return user["id"]
     return None
+
+
+def _hider(request: Request) -> int | None:
+    """Кто смотрит, если он что-то скрыл для себя (тогда ответ свой, без общего кэша)."""
+    return _hidden_owner(current_user(request)) if request.cookies.get(SESSION) else None
 
 
 GUEST_PAGES = 5          # 18.10 (приёмка п. 8, решение Артёма А+Б): гость листает первые 5 страниц выдачи, дальше — вход
@@ -640,16 +647,35 @@ def _is_guest(request: Request) -> bool:
     return not (request.cookies.get(SESSION) and current_user(request))
 
 
+def _list_limited(request: Request, guest: bool) -> bool:
+    lim = GUEST_LIST_RATE if guest else USER_LIST_RATE
+    return not _loadtest(request) and _too_often(request, "list", *lim, who=_ip_key(request) if guest else None)
+
+
+def _initial_catalog(request: Request) -> dict | None:
+    data = catalog_cache.prepared_first_page(db.get())
+    if data is None:
+        return None
+    user = current_user(request) if request.cookies.get(SESSION) else None
+    if _hidden_owner(user) or _list_limited(request, user is None):
+        return None
+    return data
+
+
 def api_listings(request: Request, body: dict | None = None):
     # В списке телефонов нет никогда — только в карточке, по одному объекту
-    guest = _is_guest(request)
-    lim = GUEST_LIST_RATE if guest else USER_LIST_RATE
-    if not _loadtest(request) and _too_often(request, "list", lim[0], lim[1], who=_ip_key(request) if guest else None):
+    user = current_user(request) if request.cookies.get(SESSION) else None
+    guest = user is None
+    if _list_limited(request, guest):
         return _err("Слишком много запросов подряд. Подождите пару минут" + (" или войдите — 14 дней бесплатно." if guest else "."), 429)
     if guest and (_num(request.query_params.get("page"), int) or 1) > GUEST_PAGES:
         return JSONResponse({"items": [], "total": 0, "offer_total": 0,
                              "page": GUEST_PAGES + 1, "pages": GUEST_PAGES, "guest_limit": True})
-    hider = _hider(request)
+    hider = _hidden_owner(user)
+    if hider is None and request.url.query == catalog_cache.FIRST_PAGE_QUERY:
+        data = catalog_cache.prepared_first_page(db.get())
+        if data is not None:
+            return JSONResponse(data)
 
     def compute():
         now = int(time.time())
